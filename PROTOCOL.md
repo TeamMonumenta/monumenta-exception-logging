@@ -47,8 +47,7 @@ any sender that can reach the endpoint and POST this shape the same way.
         "class_name": "string",
         "method": "string",
         "file": "string | null",
-        "line": 0,
-        "location": "string | null"
+        "line": 0
       }
     ],
     "cause": "{ ...same exception shape... } | null"
@@ -80,13 +79,15 @@ any sender that can reach the endpoint and POST this shape the same way.
 
 ### Frame object
 
+The server ignores frame keys not listed here, so a sender that includes extra ones is
+not rejected.
+
 | Field | Type | Description |
 |---|---|---|
 | `class_name` | string | Fully-qualified class name, e.g. `"com.playmonumenta.plugins.bosses.bosses.GenericTargetBoss"`. |
 | `method` | string | Method name, e.g. `"<init>"`, `"processEntity"`. |
 | `file` | string \| null | Source file name, e.g. `"GenericTargetBoss.java"`. Null when compiled without debug info. |
 | `line` | integer | Source line number. `-1` if unknown (native methods, or compiled without debug info). |
-| `location` | string \| null | JAR file or module the class was loaded from, e.g. `"Monumenta.jar"`, `"paper-1.20.4.jar"`. Derived from the bracketed suffix of `StackTraceElement.toString()`; null when unavailable (`"?"` in the raw output becomes null). Stored on every frame: it is what separates our own code from a third-party plugin's in an otherwise identical-looking trace. |
 
 ### Server-side limits
 
@@ -162,9 +163,8 @@ the server thread never blocks on a POST, and events are sent in the order they 
 Throwable t = logEvent.getThrown();
 StackTraceElement[] elements = t.getStackTrace();
 for (StackTraceElement ste : elements) {
-    String location = parseLocation(ste.toString()); // extract "Monumenta.jar" from "...~[Monumenta.jar:?]"
     frames.add(new Frame(ste.getClassName(), ste.getMethodName(),
-                         ste.getFileName(), ste.getLineNumber(), location));
+                         ste.getFileName(), ste.getLineNumber()));
 }
 ```
 
@@ -186,7 +186,7 @@ servers and over time:
 | `message` | `Memory leak detected in heap dump` |
 | `exception.class_name` | `com.playmonumenta.memoryleak.MemoryLeakException` |
 | `exception.message` | `Leaked: <first class in retention chain> x <instance count>`, where the separator is a U+00D7 multiplication sign, not the letter `x` |
-| `exception.frames` | One frame per step in the retention chain. `class_name` is the class at that step; `method` is the field name holding the reference, or `<ref>` if unknown. `file`, `line` and `location` are always `null`, `-1` and `null`. |
+| `exception.frames` | One frame per step in the retention chain. `class_name` is the class at that step; `method` is the field name holding the reference, or `<ref>` if unknown. `file` and `line` are always `null` and `-1`. |
 | `exception.cause` | Always `null` |
 
 What makes these group usefully is that the leaked object type appears verbatim as the
@@ -218,36 +218,31 @@ patterns, each reported as a separate ingest event.
         "class_name": "com.playmonumenta.plugins.bosses.bosses.GenericTargetBoss",
         "method": "<init>",
         "file": "GenericTargetBoss.java",
-        "line": 34,
-        "location": "Monumenta.jar"
+        "line": 34
       },
       {
         "class_name": "com.playmonumenta.plugins.bosses.BossManager",
         "method": "processEntity",
         "file": "BossManager.java",
-        "line": 1369,
-        "location": "Monumenta.jar"
+        "line": 1369
       },
       {
         "class_name": "com.playmonumenta.plugins.bosses.BossManager",
         "method": "creatureSpawnEvent",
         "file": "BossManager.java",
-        "line": 565,
-        "location": "Monumenta.jar"
+        "line": 565
       },
       {
         "class_name": "com.destroystokyo.paper.event.executor.asm.generated.GeneratedEventExecutor472",
         "method": "execute",
         "file": null,
-        "line": -1,
-        "location": null
+        "line": -1
       },
       {
         "class_name": "java.lang.Thread",
         "method": "run",
         "file": "Thread.java",
-        "line": 1583,
-        "location": null
+        "line": 1583
       }
     ],
     "cause": null

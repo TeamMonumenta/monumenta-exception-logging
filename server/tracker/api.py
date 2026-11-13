@@ -32,7 +32,6 @@ class FrameSummary:
     method: str
     file: Optional[str]
     line: int  # -1 if unknown (native method or compiled without debug info)
-    location: Optional[str] = None  # source jar, e.g. "Monumenta.jar"
 
 
 @dataclass
@@ -150,7 +149,6 @@ def _frames_from_dicts(items: list[dict[str, Any]]) -> list[FrameSummary]:
             method=f['method'],
             file=f.get('file'),
             line=f.get('line', -1),
-            location=f.get('location'),
         )
         for f in items
     ]

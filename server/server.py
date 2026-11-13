@@ -66,7 +66,6 @@ def _frame_to_json(frame: FrameSummary) -> dict[str, Any]:
         'method': frame.method,
         'file': frame.file,
         'line': frame.line,
-        'location': frame.location,
     }
 
 

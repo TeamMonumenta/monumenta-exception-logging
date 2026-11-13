@@ -72,7 +72,7 @@ def test_heap_leak_different_leaked_class_different_group(fresh_api):
             'message': 'Leaked: com/playmonumenta/plugins/SomeOtherManager x 50',
             'frames': [
                 {'class_name': 'com/playmonumenta/plugins/SomeOtherManager',
-                 'method': '<ref>', 'file': None, 'line': -1, 'location': None},
+                 'method': '<ref>', 'file': None, 'line': -1},
             ],
         },
     }

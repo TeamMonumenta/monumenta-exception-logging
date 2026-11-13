@@ -135,12 +135,12 @@ def test_summary_to_json_all_fields_present():
 
 def test_summary_to_json_owning_frame_shape():
     frame = FrameSummary(class_name="com.example.Foo", method="bar", file="Foo.java",
-                         line=7, location="Example.jar")
+                         line=7)
     data = _summary_to_json(_make_summary(
         owning_frame=frame, owning_cause_class="java.lang.IllegalStateException"))
     assert data['owning_frame'] == {
         'class_name': 'com.example.Foo', 'method': 'bar', 'file': 'Foo.java',
-        'line': 7, 'location': 'Example.jar',
+        'line': 7,
     }
     assert data['owning_cause_class'] == 'java.lang.IllegalStateException'
 
@@ -150,11 +150,11 @@ def test_details_to_json_frame_shape():
     data = _details_to_json(d)
     assert data['canonical_frames'] == [
         {'class_name': 'com.example.Foo', 'method': 'bar', 'file': 'Foo.java',
-         'line': 1, 'location': None}
+         'line': 1}
     ]
     assert data['canonical_trace'][1] == {
         'class_name': 'com.example.Baz', 'method': 'qux', 'file': None,
-        'line': -1, 'location': None
+        'line': -1
     }
 
 
@@ -1050,7 +1050,7 @@ def test_details_to_json_cause_chain():
             'class_name': 'java.lang.IllegalArgumentException',
             'message': 'World unloaded',
             'frames': [{'class_name': 'com.example.Deep', 'method': 'run',
-                        'file': 'Deep.java', 'line': 7, 'location': None}],
+                        'file': 'Deep.java', 'line': 7}],
         },
         {'class_name': 'java.lang.NullPointerException', 'message': '', 'frames': []},
     ]

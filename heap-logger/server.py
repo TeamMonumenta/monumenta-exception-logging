@@ -139,7 +139,6 @@ def _build_exception(pattern: dict, server_id: str, timestamp_ms: int) -> dict:
             "method": entry["field_name"] if entry["field_name"] else "<ref>",
             "file": None,
             "line": -1,
-            "location": None,
         }
         for entry in chain
     ]

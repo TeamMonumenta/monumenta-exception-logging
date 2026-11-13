@@ -60,7 +60,7 @@ below for why the split runs where it does.
   `"... Entity name='Souls Unleashed', tags=[boss_generic]"` is stored as
   `"... Entity name=<str>, tags=<data>"`. It is a fingerprint input, and is also what
   `/search` and notify rules match against.
-- `canonical_frames`: JSON array of `{class_name, method, file, line, location}` objects
+- `canonical_frames`: JSON array of `{class_name, method, file, line}` objects
   for the application frames that were hashed. Their `class_name.method` sequence is by
   construction the same for every occurrence in the group - that is what the fingerprint
   hashes - but the `file`/`line` values track the newest occurrence.

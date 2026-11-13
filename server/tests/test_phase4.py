@@ -475,7 +475,7 @@ def test_summary_lines_omit_owning_frame_when_there_is_none(fresh_api):
 
 def _frame(cls: str, method: str, line: int) -> dict:
     return {'class_name': cls, 'method': method, 'file': cls.rsplit('.', 1)[-1] + '.java',
-            'line': line, 'location': None}
+            'line': line}
 
 
 _TICK = _frame('net.minecraft.server.MinecraftServer', 'tickServer', 1525)

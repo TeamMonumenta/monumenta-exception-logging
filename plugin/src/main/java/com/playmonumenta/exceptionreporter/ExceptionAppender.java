@@ -120,8 +120,7 @@ public class ExceptionAppender extends AbstractAppender {
 				frameClass,
 				ste.getMethodName(),
 				ste.getFileName(),
-				frameLine,
-				extractLocation(ste)
+				frameLine
 			));
 		}
 
@@ -140,24 +139,5 @@ public class ExceptionAppender extends AbstractAppender {
 			frames,
 			cause
 		);
-	}
-
-	// Extracts the JAR name from the bracket suffix Log4j2 or the JVM appends to
-	// StackTraceElement.toString(), e.g. "~[Monumenta.jar:?]" → "Monumenta.jar".
-	// Returns null when the location is unavailable ("?") or absent.
-	private static @Nullable String extractLocation(StackTraceElement ste) {
-		String str = ste.toString();
-		int bracketStart = str.lastIndexOf('[');
-		if (bracketStart == -1) {
-			return null;
-		}
-		int bracketEnd = str.indexOf(']', bracketStart);
-		if (bracketEnd == -1) {
-			return null;
-		}
-		String content = str.substring(bracketStart + 1, bracketEnd);
-		int colonIdx = content.indexOf(':');
-		String jar = colonIdx >= 0 ? content.substring(0, colonIdx) : content;
-		return (jar.isEmpty() || jar.equals("?")) ? null : jar;
 	}
 }

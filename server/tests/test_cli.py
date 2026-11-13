@@ -280,7 +280,7 @@ def test_fmt_group_line_shows_owning_frame():
         'exception_class': 'java.lang.IllegalStateException',
         'recent_count': 0, 'total_count': 0, 'server_counts': {}, 'last_seen': 0,
         'owning_frame': {'class_name': 'com.example.Foo', 'method': 'bar',
-                         'file': 'Foo.java', 'line': 42, 'location': None},
+                         'file': 'Foo.java', 'line': 42},
         'owning_cause_class': None,
     }
     assert exctl.fmt_group_line(g).endswith('   at Foo.bar:42')
@@ -290,7 +290,7 @@ def test_fmt_owning_frame_names_the_cause_it_came_from():
     g = {
         'exception_class': 'java.util.concurrent.CompletionException',
         'owning_frame': {'class_name': 'com.example.Foo$1', 'method': 'run',
-                         'file': None, 'line': -1, 'location': None},
+                         'file': None, 'line': -1},
         'owning_cause_class': 'java.lang.ClassCastException',
     }
     assert exctl.fmt_owning_frame(g) == 'Foo$1.run (via ClassCastException)'

@@ -438,16 +438,15 @@ def _wrapped_event(server_id: str = 'survival-0') -> dict:
         'message': 'Task #1 generated an exception',
         'frames': [{'class_name': 'org.bukkit.craftbukkit.scheduler.CraftScheduler',
                     'method': 'mainThreadHeartbeat', 'file': 'CraftScheduler.java',
-                    'line': 497, 'location': None}],
+                    'line': 497}],
         'cause': {
             'class_name': 'java.lang.IllegalArgumentException',
             'message': 'World unloaded',
             'frames': [
                 {'class_name': 'org.bukkit.World', 'method': 'getBlockAt',
-                 'file': 'World.java', 'line': 3, 'location': None},
+                 'file': 'World.java', 'line': 3},
                 {'class_name': 'com.playmonumenta.plugins.depths.DepthsUtils$1',
-                 'method': 'run', 'file': 'DepthsUtils.java', 'line': 258,
-                 'location': 'Monumenta.jar'},
+                 'method': 'run', 'file': 'DepthsUtils.java', 'line': 258},
             ],
             'cause': {
                 'class_name': 'java.lang.NullPointerException',
@@ -476,7 +475,6 @@ def test_owning_frame_prefers_deepest_cause_with_an_app_frame(fresh_api):
     assert g.owning_frame is not None
     assert g.owning_frame.class_name == 'com.playmonumenta.plugins.depths.DepthsUtils$1'
     assert g.owning_frame.line == 258
-    assert g.owning_frame.location == 'Monumenta.jar'
     assert g.owning_cause_class == 'java.lang.IllegalArgumentException'
 
 
@@ -484,7 +482,7 @@ def test_owning_frame_falls_back_to_outer_trace_when_no_cause_has_one(fresh_api)
     ev = _wrapped_event()
     ev['exception']['frames'].append(
         {'class_name': 'com.playmonumenta.plugins.Outer', 'method': 'tick',
-         'file': 'Outer.java', 'line': 5, 'location': None})
+         'file': 'Outer.java', 'line': 5})
     ev['exception']['cause']['frames'].pop()  # drop the cause's only app frame
     fresh_api.ingest_event(parse_event(ev))
     [g] = fresh_api.list_groups()
@@ -497,7 +495,7 @@ def test_owning_frame_picks_the_deepest_of_several_causes(fresh_api):
     ev = _wrapped_event()
     ev['exception']['cause']['cause']['frames'] = [
         {'class_name': 'com.playmonumenta.plugins.Inner', 'method': 'apply',
-         'file': 'Inner.java', 'line': 9, 'location': None}]
+         'file': 'Inner.java', 'line': 9}]
     fresh_api.ingest_event(parse_event(ev))
     [g] = fresh_api.list_groups()
     assert g.owning_frame is not None

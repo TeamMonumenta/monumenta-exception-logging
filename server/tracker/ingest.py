@@ -14,11 +14,12 @@ from .fingerprint import compute_fingerprint, extract_app_frames, normalize_mess
 
 
 class FrameModel(BaseModel):
+    """One stack frame. Keys not listed here are ignored (pydantic's default), so a sender
+    may include extra per-frame fields without being rejected."""
     class_name: str
     method: str
     file: Optional[str] = None
     line: int = -1
-    location: Optional[str] = None
 
 
 class ExceptionModel(BaseModel):
@@ -47,15 +48,10 @@ def parse_event(raw: dict[str, Any]) -> IngestEvent:
 
 
 def _frames_to_json_shape(frames: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Project frames onto the fields stored in the database.
-
-    `location` is the source jar, which distinguishes our code from a third-party
-    plugin's in an otherwise identical-looking trace.
-    """
+    """Project frames onto the fields stored in the database."""
     return [
         {'class_name': f['class_name'], 'method': f['method'],
-         'file': f.get('file'), 'line': f.get('line', -1),
-         'location': f.get('location')}
+         'file': f.get('file'), 'line': f.get('line', -1)}
         for f in frames
     ]
 
@@ -85,7 +81,7 @@ def flatten_cause_chain(exc: ExceptionModel) -> list[dict[str, Any]]:
             # 10x here, and this is the one path with a hostile-input cap.
             'frames': [
                 {'class_name': f.class_name, 'method': f.method,
-                 'file': f.file, 'line': f.line, 'location': f.location}
+                 'file': f.file, 'line': f.line}
                 for f in cause.frames[:MAX_CAUSE_FRAMES]
             ],
         })

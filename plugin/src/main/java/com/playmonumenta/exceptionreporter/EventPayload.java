@@ -56,14 +56,12 @@ class EventPayload {
 		final String method;
 		final @Nullable String file;
 		final int line;
-		final @Nullable String location;
 
-		FrameData(String className, String method, @Nullable String file, int line, @Nullable String location) {
+		FrameData(String className, String method, @Nullable String file, int line) {
 			this.className = className;
 			this.method = method;
 			this.file = file;
 			this.line = line;
-			this.location = location;
 		}
 	}
 }

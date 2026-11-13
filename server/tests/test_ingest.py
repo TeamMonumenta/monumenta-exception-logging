@@ -115,7 +115,7 @@ def test_ingest_cme_canonical_frames_skip_third_party(fresh_api):
 def test_different_uuids_in_message_same_group(fresh_api):
     """Two NPEs that differ only in a UUID in their message must map to the same group."""
     frame = {'class_name': 'com.playmonumenta.plugins.Foo', 'method': 'bar',
-             'file': 'Foo.java', 'line': 10, 'location': 'Monumenta.jar'}
+             'file': 'Foo.java', 'line': 10}
     event_a = {**EXAMPLE_EVENT, 'exception': {
         **EXAMPLE_EVENT['exception'],
         'class_name': 'java.lang.NullPointerException',
@@ -172,13 +172,13 @@ def test_no_app_frames_falls_back_to_first_n(fresh_api):
         'message': 'Fallback test',
         'frames': [
             {'class_name': 'java.lang.Thread', 'method': 'run',
-             'file': 'Thread.java', 'line': 1583, 'location': None},
+             'file': 'Thread.java', 'line': 1583},
             {'class_name': 'java.util.concurrent.FutureTask', 'method': 'run',
-             'file': 'FutureTask.java', 'line': 317, 'location': None},
+             'file': 'FutureTask.java', 'line': 317},
             {'class_name': 'java.util.concurrent.ThreadPoolExecutor', 'method': 'runWorker',
-             'file': 'ThreadPoolExecutor.java', 'line': 1144, 'location': None},
+             'file': 'ThreadPoolExecutor.java', 'line': 1144},
             {'class_name': 'java.util.concurrent.ThreadPoolExecutor$Worker', 'method': 'run',
-             'file': 'ThreadPoolExecutor.java', 'line': 642, 'location': None},
+             'file': 'ThreadPoolExecutor.java', 'line': 642},
         ],
     }}
     fp, _ = fresh_api.ingest_event(parse_event(no_app_event))
@@ -221,7 +221,7 @@ def test_cause_chain_is_parsed():
         'class_name': 'java.io.IOException',
         'message': 'disk full',
         'frames': [{'class_name': 'java.io.FileOutputStream', 'method': 'write',
-                    'file': 'FileOutputStream.java', 'line': 100, 'location': None}],
+                    'file': 'FileOutputStream.java', 'line': 100}],
         'cause': None,
     }
     event = {**EXAMPLE_EVENT, 'exception': {**EXAMPLE_EVENT['exception'], 'cause': cause}}
@@ -237,14 +237,14 @@ def test_different_cause_chains_same_top_level_same_group(fresh_api):
         'class_name': 'java.io.IOException',
         'message': 'network error',
         'frames': [{'class_name': 'java.io.InputStream', 'method': 'read',
-                    'file': 'InputStream.java', 'line': 10, 'location': None}],
+                    'file': 'InputStream.java', 'line': 10}],
         'cause': None,
     }
     cause_b = {
         'class_name': 'java.sql.SQLException',
         'message': 'query failed',
         'frames': [{'class_name': 'java.sql.Connection', 'method': 'prepareStatement',
-                    'file': 'Connection.java', 'line': 55, 'location': None}],
+                    'file': 'Connection.java', 'line': 55}],
         'cause': None,
     }
     event_a = {**EXAMPLE_EVENT, 'exception': {**EXAMPLE_EVENT['exception'], 'cause': cause_a}}
@@ -297,15 +297,14 @@ _WRAPPED_EVENT = {
         'frames': [
             {'class_name': 'org.bukkit.craftbukkit.v1_20_R3.scheduler.CraftScheduler',
              'method': 'mainThreadHeartbeat', 'file': 'CraftScheduler.java',
-             'line': 497, 'location': None},
+             'line': 497},
         ],
         'cause': {
             'class_name': 'java.lang.IllegalArgumentException',
             'message': 'World unloaded',
             'frames': [
                 {'class_name': 'com.playmonumenta.plugins.depths.DepthsUtils$1',
-                 'method': 'run', 'file': 'DepthsUtils.java', 'line': 258,
-                 'location': 'Monumenta.jar'},
+                 'method': 'run', 'file': 'DepthsUtils.java', 'line': 258},
             ],
             'cause': {
                 'class_name': 'java.lang.NullPointerException',
@@ -424,13 +423,6 @@ def test_fingerprint_inputs_are_not_rewritten(fresh_api):
         'org.bukkit.craftbukkit.v1_20_R3.scheduler.CraftScheduler.mainThreadHeartbeat']
 
 
-def test_frames_keep_their_source_jar(fresh_api):
-    fp, _ = fresh_api.ingest_event(parse_event(_WRAPPED_EVENT))
-    details = fresh_api.get_group_details(fp)
-    assert details.canonical_trace[0].location is None
-    assert details.cause_chain[0].frames[0].location == 'Monumenta.jar'
-
-
 # ---------------------------------------------------------------------------
 # Raw event retention
 # ---------------------------------------------------------------------------
@@ -447,9 +439,8 @@ def test_raw_event_round_trips_through_parse_event(fresh_api):
     restored = parse_event(json.loads(zlib.decompress(blob).decode('utf-8')))
     original = parse_event(_WRAPPED_EVENT)
     assert restored == original
-    # Including the cause chain and per-frame source jars.
+    # Including the cause chain.
     assert restored.exception.cause is not None
-    assert restored.exception.cause.frames[0].location == 'Monumenta.jar'
     assert fresh_api.get_group_details(fp).total_count == 1
 
 
@@ -640,7 +631,7 @@ def test_cause_chain_frames_are_capped(fresh_api):
     wide = copy.deepcopy(_WRAPPED_EVENT)
     wide['exception']['cause']['frames'] = [
         {'class_name': f'com.example.C{i}', 'method': 'run', 'file': None,
-         'line': -1, 'location': None}
+         'line': -1}
         for i in range(MAX_CAUSE_FRAMES * 3)
     ]
     fp, _ = fresh_api.ingest_event(parse_event(wide))
@@ -662,11 +653,11 @@ def test_refingerprint_uses_the_full_trace_not_the_hashed_subset(fresh_api):
     event = copy.deepcopy(_WRAPPED_EVENT)
     event['exception']['frames'] = [
         {'class_name': 'org.bukkit.craftbukkit.scheduler.CraftScheduler',
-         'method': 'mainThreadHeartbeat', 'file': 'CS.java', 'line': 1, 'location': None},
+         'method': 'mainThreadHeartbeat', 'file': 'CS.java', 'line': 1},
         {'class_name': 'com.playmonumenta.plugins.A', 'method': 'a',
-         'file': 'A.java', 'line': 2, 'location': 'Monumenta.jar'},
+         'file': 'A.java', 'line': 2},
         {'class_name': 'com.example.deep.Target', 'method': 'boom',
-         'file': 'Target.java', 'line': 3, 'location': 'Other.jar'},
+         'file': 'Target.java', 'line': 3},
     ]
     fp, _ = fresh_api.ingest_event(parse_event(event))
     # Only the Monumenta frame was hashed, so the com.example frame survives
@@ -733,7 +724,7 @@ def test_an_oversized_payload_is_not_stored(fresh_api):
     # limit and prove nothing.
     huge['exception']['frames'] = [
         {'class_name': 'com.playmonumenta.plugins.P' + os.urandom(64).hex(),
-         'method': 'run', 'file': 'P.java', 'line': i, 'location': 'Monumenta.jar'}
+         'method': 'run', 'file': 'P.java', 'line': i}
         for i in range(1200)
     ]
     fp, _ = fresh_api.ingest_event(parse_event(huge))
@@ -761,17 +752,17 @@ def test_occurrences_can_be_regrouped_from_their_stored_payloads(fresh_api):
     # shape that makes distinct bugs share one group today.
     scheduler = [
         {'class_name': 'org.bukkit.Scheduler', 'method': f'tick{i}', 'file': 'S.java',
-         'line': i, 'location': None}
+         'line': i}
         for i in range(3)
     ]
     a = copy.deepcopy(_WRAPPED_EVENT)
     a['exception']['frames'] = scheduler + [
         {'class_name': 'com.vendor.alpha.One', 'method': 'go', 'file': 'A.java',
-         'line': 2, 'location': 'Alpha.jar'}]
+         'line': 2}]
     b = copy.deepcopy(a)
     b['exception']['frames'] = scheduler + [
         {'class_name': 'com.vendor.beta.Two', 'method': 'go', 'file': 'B.java',
-         'line': 3, 'location': 'Beta.jar'}]
+         'line': 3}]
 
     fp_a, _ = fresh_api.ingest_event(parse_event(a))
     fp_b, _ = fresh_api.ingest_event(parse_event(b))

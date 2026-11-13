@@ -130,8 +130,8 @@ frames are scheduler or future plumbing, and `owning_frame` is the useful one.
 | `muted_by`, `muted_at`, `resolved_by`, `resolved_at` | string \| integer \| null | Attribution for the current state; all four are null once a group is unmuted. |
 
 Frame objects everywhere (`owning_frame`, `canonical_frames`, `canonical_trace`, and
-each cause's `frames`) carry `class_name`, `method`, `file`, `line` and `location` - the source jar,
-or null. The 24-hour and 7-day windows here are fixed and ignore `window_hours`.
+each cause's `frames`) carry `class_name`, `method`, `file` and `line`. The 24-hour and
+7-day windows here are fixed and ignore `window_hours`.
 
 ### Fix attempts
 
