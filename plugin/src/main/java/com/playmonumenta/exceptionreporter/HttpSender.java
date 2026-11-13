@@ -12,7 +12,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.logging.Logger;
+import org.slf4j.Logger;
 
 class HttpSender {
 	private final String mIngestUrl;
@@ -43,14 +43,14 @@ class HttpSender {
 						.build();
 					HttpResponse<Void> response = mHttpClient.send(request, HttpResponse.BodyHandlers.discarding());
 					if (response.statusCode() != 204) {
-						mLogger.warning("Ingest returned HTTP " + response.statusCode());
-					} else if (ExceptionReporterPlugin.verbose) {
+						mLogger.warn("Ingest returned HTTP " + response.statusCode());
+					} else if (ExceptionReporter.verbose) {
 						mLogger.info("[verbose] exception event POST'd: HTTP 204");
 					}
 				} catch (InterruptedException e) {
 					Thread.currentThread().interrupt();
 				} catch (IOException e) {
-					mLogger.warning("Failed to send exception event: " + e.getMessage());
+					mLogger.warn("Failed to send exception event: " + e.getMessage());
 				}
 			});
 		} catch (RejectedExecutionException ignored) {

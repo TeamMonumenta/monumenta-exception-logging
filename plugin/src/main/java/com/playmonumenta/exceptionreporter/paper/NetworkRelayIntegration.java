@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Byron Marohn
 
-package com.playmonumenta.exceptionreporter;
+package com.playmonumenta.exceptionreporter.paper;
 
 import com.playmonumenta.networkrelay.shardhealth.LowMemoryEvent;
 import org.bukkit.event.EventHandler;

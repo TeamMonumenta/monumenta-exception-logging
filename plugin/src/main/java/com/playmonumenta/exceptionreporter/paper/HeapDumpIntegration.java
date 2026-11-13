@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Byron Marohn
 
-package com.playmonumenta.exceptionreporter;
+package com.playmonumenta.exceptionreporter.paper;
 
 import com.google.gson.Gson;
 import java.io.IOException;
@@ -68,7 +68,7 @@ class HeapDumpIntegration {
 		((org.apache.logging.log4j.core.Logger) LogManager.getRootLogger()).addAppender(mWatcher);
 	}
 
-	/** Remove the log watcher. Called from ExceptionReporterPlugin.onDisable(). */
+	/** Remove the log watcher. Called from ExceptionReporterPaper.onDisable(). */
 	void shutdown() {
 		((org.apache.logging.log4j.core.Logger) LogManager.getRootLogger()).removeAppender(mWatcher);
 		mWatcher.stop();

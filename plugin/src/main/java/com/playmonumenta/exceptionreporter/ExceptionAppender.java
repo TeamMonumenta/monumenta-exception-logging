@@ -8,8 +8,6 @@ import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.Appender;
 import org.apache.logging.log4j.core.Core;
 import org.apache.logging.log4j.core.LogEvent;
@@ -17,10 +15,10 @@ import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.apache.logging.log4j.core.config.plugins.Plugin;
 import org.jetbrains.annotations.Nullable;
+import org.slf4j.Logger;
 
 @Plugin(name = "MonumentaExceptionReporter", category = Core.CATEGORY_NAME, elementType = Appender.ELEMENT_TYPE)
 public class ExceptionAppender extends AbstractAppender {
-	private static final Logger LOGGER = LogManager.getLogger(ExceptionAppender.class);
 	private static final int MAX_EVENTS_PER_SECOND = 20;
 	private static final int MAX_CAUSE_DEPTH = 5;
 
@@ -28,13 +26,15 @@ public class ExceptionAppender extends AbstractAppender {
 	private final String mServerId;
 	private final HttpSender mSender;
 	private final Level mMinLevel;
+	private final Logger mLogger;
 	private volatile @Nullable Thread mRateLimitThread;
 
-	protected ExceptionAppender(String serverId, HttpSender sender, Level minLevel) {
+	ExceptionAppender(String serverId, HttpSender sender, Level minLevel, Logger logger) {
 		super("MonumentaExceptionReporter", null, null, true, Property.EMPTY_ARRAY);
 		mServerId = serverId;
 		mSender = sender;
 		mMinLevel = minLevel;
+		mLogger = logger;
 	}
 
 	@Override
@@ -81,8 +81,8 @@ public class ExceptionAppender extends AbstractAppender {
 		if (mEventsThisSecond.getAndIncrement() >= MAX_EVENTS_PER_SECOND) {
 			return;
 		}
-		if (ExceptionReporterPlugin.verbose) {
-			LOGGER.info("[verbose] queuing exception: {} : {}", thrown.getClass().getName(), thrown.getMessage());
+		if (ExceptionReporter.verbose) {
+			mLogger.info("[verbose] queuing exception: {} : {}", thrown.getClass().getName(), thrown.getMessage());
 		}
 		mSender.send(buildPayload(event, thrown));
 	}
