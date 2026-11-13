@@ -4,6 +4,7 @@
 package com.playmonumenta.exceptionreporter.velocity;
 
 import com.google.inject.Inject;
+import com.playmonumenta.exceptionreporter.BuildConstants;
 import com.playmonumenta.exceptionreporter.ExceptionReporter;
 import com.playmonumenta.exceptionreporter.ReporterConfig;
 import com.velocitypowered.api.command.CommandManager;
@@ -18,7 +19,7 @@ import org.slf4j.Logger;
 @Plugin(
 	id = "monumenta-exception-reporter",
 	name = "MonumentaExceptionReporter",
-	version = "",
+	version = BuildConstants.VERSION,
 	url = "",
 	description = "Reports logged exceptions to the Monumenta exception tracker",
 	authors = {"Team Monumenta"}
@@ -45,7 +46,7 @@ public class ExceptionReporterVelocity {
 			mLogger.warn("HEAPLOG_INGEST_URL / HEAPLOG_AUTO_DUMP are set, but heap dump reporting is not supported on Velocity; ignoring them.");
 		}
 
-		mLogger.info("  Started: server=" + config.serverName());
+		mLogger.info("  Started: server=" + config.serverName() + " version=" + BuildConstants.VERSION);
 	}
 
 	@Subscribe

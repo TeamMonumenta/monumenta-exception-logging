@@ -3,6 +3,7 @@
 
 package com.playmonumenta.exceptionreporter.paper;
 
+import com.playmonumenta.exceptionreporter.BuildConstants;
 import com.playmonumenta.exceptionreporter.ExceptionReporter;
 import com.playmonumenta.exceptionreporter.ReporterConfig;
 import org.bukkit.Bukkit;
@@ -38,7 +39,7 @@ public class ExceptionReporterPaper extends JavaPlugin {
 		commandMap.register(getName(), new TestExceptionCommand(getSLF4JLogger()));
 		commandMap.register(getName(), new ExceptionVerboseCommand());
 
-		getLogger().info("  Started: server=" + config.serverName());
+		getLogger().info("  Started: server=" + config.serverName() + " version=" + BuildConstants.VERSION);
 	}
 
 	private void tryRegisterAutoTrigger(HeapDumpIntegration heapDump) {

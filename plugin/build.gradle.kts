@@ -1,15 +1,13 @@
 import net.minecrell.pluginyml.bukkit.BukkitPluginDescription
 
 plugins {
-	id("com.playmonumenta.gradle-config") version "3+"
+	id("com.playmonumenta.gradle-config") version "5.8.0"
 }
 
 dependencies {
 	compileOnly(libs.gson)
 	compileOnly(libs.log4jCore)
 	compileOnly(libs.monumentaNetworkRelay)
-	compileOnly(libs.velocity)
-	annotationProcessor(libs.velocity)
 }
 
 monumenta {
@@ -21,4 +19,5 @@ monumenta {
 		"1.18",
 		softDepends = listOf("MonumentaNetworkRelay", "spark"),
 	)
+	velocity("3.3.0-SNAPSHOT", "com.playmonumenta.exceptionreporter")
 }
