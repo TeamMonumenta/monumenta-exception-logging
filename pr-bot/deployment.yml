@@ -82,7 +82,7 @@ spec:
         - name: DISCORD_CHANNEL
           value: "1050466266890109019"
         - name: GITHUB_REPOS
-          value: "TeamMonumenta/monumenta-plugins,TeamMonumenta/monumenta-server-management,TeamMonumenta/monumenta-mixins,TeamMonumenta/library-of-souls,TeamMonumenta/scripted-quests,TeamMonumenta/monumenta-automation"
+          value: "TeamMonumenta/monumenta-plugins,TeamMonumenta/monumenta-server-management,TeamMonumenta/monumenta-mixins,TeamMonumenta/library-of-souls,TeamMonumenta/scripted-quests,TeamMonumenta/monumenta-automation,TeamMonumenta/monumenta-runestones"
         - name: REACTION_MERGED
           value: "merged:1050492627692294204"
         - name: VERBOSE
