@@ -315,6 +315,12 @@ def _fmt_details_lines(details: GroupDetails) -> list[str]:
     # Paper's "Could not pass event X to Monumenta v11.88.1".
     if details.latest_log_message and details.latest_log_message != details.latest_message:
         lines.append(f"Logged as: {_inline_code(details.latest_log_message)}")
+    if details.notes:
+        lines.append("**Notes:**")
+        # Escaped and on one line, so a note can't open a code block that swallows the
+        # trace, or forge a line like "Resolved by".
+        lines += [f"`{n.id}` <t:{int(n.created_at.timestamp())}:d> "
+                  f"{_one_line(n.author)}: {_one_line(n.text)}" for n in details.notes]
     lines += ["**Stack trace:**"] + [_fmt_frame(f) for f in details.canonical_trace]
     lines += _fmt_cause_chain_lines(details)
     if details.status == "muted" and details.muted_by:
@@ -324,6 +330,10 @@ def _fmt_details_lines(details: GroupDetails) -> list[str]:
         ts = int(details.resolved_at.timestamp()) if details.resolved_at else 0
         lines.insert(1, f"Resolved by {details.resolved_by} on <t:{ts}:f>")
     return lines
+
+
+def _one_line(text: str) -> str:
+    return discord.utils.escape_markdown(" ".join(text.split()))
 
 
 def _chunk_lines(lines: list[str], limit: int = _MAX_MSG_LEN) -> list[str]:
@@ -377,7 +387,10 @@ class ExceptionBot(commands.Bot):
                  slash_command_prefix: str = "",
                  config: Optional[TrackerConfig] = None):
         intents = discord.Intents.default()
-        super().__init__(command_prefix="!", intents=intents)
+        # Nothing the bot sends should ping anyone: notes and exception messages are
+        # arbitrary text.
+        super().__init__(command_prefix="!", intents=intents,
+                         allowed_mentions=discord.AllowedMentions.none())
         self.tracker = tracker
         self.channel_id = channel_id
         self.refresh_period = refresh_period

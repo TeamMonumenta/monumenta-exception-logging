@@ -229,6 +229,28 @@ CREATE TABLE pending_discord_deletes (
 
 ---
 
+### `group_notes`
+
+Free-text notes on a group (NETWORK_API.md, "Notes"). One row per note, so adding one
+is a single insert and never rewrites another.
+
+```sql
+CREATE TABLE group_notes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,  -- shown with each note; delete takes it
+    group_id    INTEGER NOT NULL REFERENCES error_groups(id) ON DELETE CASCADE,
+    created_at  INTEGER NOT NULL,   -- epoch seconds
+    author      TEXT NOT NULL,      -- display name resolved from the token, like muted_by
+    text        TEXT NOT NULL       -- stripped, at most MAX_NOTE_LENGTH (1500) characters
+);
+
+CREATE INDEX idx_group_notes_group ON group_notes(group_id);
+```
+
+Notes go with their group: expiry and purge delete the group row and the cascade takes the
+notes. A regrouping merge moves the loser's notes to the winner (see "Regrouping").
+
+---
+
 ### `api_tokens`
 
 Bearer tokens for the network API (see NETWORK_API.md's "Attribution" section), minted
@@ -455,6 +477,7 @@ merges groups that a tightened rule (a new token type, say) should now consider 
      `has_activity = 1`.
    - Re-parent all `occurrences` and merge `server_hour_counts` into the winner (upsert,
      summing counts), then delete the loser's `server_hour_counts` rows.
+   - Re-parent the loser's `group_notes` to the winner.
    - If the loser had a `discord_message_id`: the winner adopts it when it has none of
      its own, otherwise the loser's is queued in `pending_discord_deletes`.
    - Delete the loser group row.
@@ -523,6 +546,7 @@ commits.
 | 1 | The schema as it stood, including the `fix_attempts` table of the Chisel integration |
 | 2 | Drops `fix_attempts` |
 | 3 | Adds `api_tokens.scope` |
+| 4 | Adds `group_notes` |
 
 ---
 

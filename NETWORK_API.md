@@ -16,7 +16,7 @@ curl -X POST http://localhost:8080/api/groups/95daa028/mute \
 ## Trust model
 
 Every endpoint but `/api/health` requires a user's bearer token (see "Attribution"
-below). A read-only token can make every `GET` request; a `POST` with one gets
+below). A read-only token can make every `GET` request; any other method with one gets
 `403 {"error": "this token is read-only"}`. `/ingest` is not on this port at all. See
 [README.md](README.md#security) for how the two ports and their tokens fit together.
 
@@ -56,7 +56,8 @@ until they are.
   `/api/*` path (`404`), a wrong method (`405`), and an unhandled server-side error
   (`500`). Only `/api/*` responds this way; `/ingest` keeps Quart's default pages.
 - The token is checked before anything else: `401` for a missing or bad one, then `403`
-  for a read-only one on a `POST`, and only then `404` for an unknown group.
+  for a read-only one on anything but `GET`, `HEAD` or `OPTIONS`, and only then `404` for
+  an unknown group.
 
 ## Endpoints
 
@@ -65,14 +66,25 @@ until they are.
 | `GET` | `/api/health` | - | `{"ok": true}` |
 | `GET` | `/api/groups` | `status, server, search, new_within_hours, window_hours=24, sort, limit=50 (<=500), offset=0` | `{groups: [...], total: N}`, where `total` counts every group matching the filters, before `limit`/`offset`. |
 | `GET` | `/api/groups/<id>` | - | Full group details; `404` if unknown. See "Group details" below. |
-| `GET` | `/api/groups/<id>/occurrences` | `limit=20` (<=500) | `{occurrences: [...]}`, newest first. Each is `{timestamp, server, message, log_message}`, both messages raw and un-normalized. `log_message` is often where per-event context lives (Paper's scheduler puts the task id there). |
+| `GET` | `/api/groups/<id>/occurrences` | `limit=20` (<=500, or <=20 with `raw=1`), `offset=0`, `raw` | `{occurrences: [...]}`, newest first. Each is `{id, timestamp, server, message, log_message}`, both messages raw and un-normalized. `log_message` is often where per-event context lives (Paper's scheduler puts the task id there). With `raw=1`, each also has `raw_event`: the original ingest payload ([PROTOCOL.md](PROTOCOL.md)) where it was stored, else null (see SCHEMA.md, `raw_event`). Occurrences that arrive while you page shift later pages, so drop ids you have already seen. |
 | `GET` | `/api/servers` | - | `{"servers": [...]}` - every server that has ever contributed a retained occurrence, sorted. |
-| `POST` | `/api/groups/<id>/mute` | `Authorization: Bearer` | Updated group details JSON. |
-| `POST` | `/api/groups/<id>/unmute` | `Authorization: Bearer` | Also un-resolves, matching `/unmute`'s behavior, and clears both attributions. |
-| `POST` | `/api/groups/<id>/resolve` | `Authorization: Bearer` | Updated group details JSON. |
+| `POST` | `/api/groups/<id>/mute` | optional `{"note": "..."}` | Updated group details JSON. A note is added before the change; an unusable one, or a body that isn't JSON, is `400` and changes nothing. |
+| `POST` | `/api/groups/<id>/unmute` | optional `{"note": "..."}` | Also un-resolves, matching `/unmute`'s behavior, and clears both attributions. |
+| `POST` | `/api/groups/<id>/resolve` | optional `{"note": "..."}` | Updated group details JSON. |
+| `POST` | `/api/groups/<id>/notes` | `{"note": "..."}` | Adds a note; returns the updated group details, plus the new note as `note`. `400` for a body that isn't JSON, or a missing, empty or too long note (over 1500 characters). |
+| `DELETE` | `/api/groups/<id>/notes/<note_id>` | - | Deletes one of the group's notes; returns the updated group details. `404` if the group has no such note. |
 
 Every successful group mutation also re-edits the group's Discord channel message, if it has
-one, so the two surfaces never disagree.
+one, so the two surfaces never disagree. Notes don't appear in the channel message, so
+adding or deleting one doesn't edit it.
+
+### Notes
+
+Free text attached to a group, for whoever looks at it next: where its fix is, what was
+found, why nothing needs doing. Each note is its own row, so adding one never rewrites
+another, and notes go when their group expires. They can't be edited; delete one and add
+it again. The author is the token's Discord user, resolved as for mutations. Notes show in
+`GET /api/groups/<id>`, Discord's `/details` and the `:question:` DM.
 
 ### `GET /api/groups` query parameters
 
@@ -88,7 +100,8 @@ one, so the two surfaces never disagree.
 
 Each element of `groups` carries `fingerprint`, `exception_class`, `message_template`,
 `status`, `first_seen`, `last_seen`, `total_count`, `recent_count` (occurrences within
-`window_hours`), `server_counts` (the same window, broken down by server), and:
+`window_hours`), `server_counts` (the same window, broken down by server), `note_count`,
+and:
 
 | Field | Type | Notes |
 |---|---|---|
@@ -116,6 +129,7 @@ frames are scheduler or future plumbing, and `owning_frame` is the useful one.
 | `hourly_timeline` | array of `[hour_start, count]` | Fixed 7-day window, hourly buckets, ascending. |
 | `latest_message`, `latest_log_message` | string \| null | Raw, un-normalized text from the newest retained occurrence; null once all occurrences have aged out. |
 | `muted_by`, `muted_at`, `resolved_by`, `resolved_at` | string \| integer \| null | Attribution for the current state; all four are null once a group is unmuted. |
+| `notes` | array of `{id, created_at, author, text}` | The group's notes, oldest first. |
 
 Frame objects everywhere (`owning_frame`, `canonical_frames`, `canonical_trace`, and
 each cause's `frames`) carry `class_name`, `method`, `file` and `line`. The 24-hour and

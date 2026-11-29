@@ -210,6 +210,8 @@ def fmt_group_line(g: dict[str, Any]) -> str:
     owning = fmt_owning_frame(g)
     if owning is not None:
         line += f"   at {owning}"
+    if g.get('note_count'):
+        line += f"   [{g['note_count']} note{'s' if g['note_count'] != 1 else ''}]"
     return line
 
 
@@ -262,6 +264,10 @@ def fmt_details(d: dict[str, Any]) -> str:
         lines.append(f"Muted by {d['muted_by']} on {fmt_timestamp(d['muted_at'])}")
     if d['status'] == 'resolved' and d.get('resolved_by'):
         lines.append(f"Resolved by {d['resolved_by']} on {fmt_timestamp(d['resolved_at'])}")
+    notes: list[dict[str, Any]] = d.get('notes') or []
+    if notes:
+        lines.append("Notes:")
+        lines.extend(fmt_note_line(n) for n in notes)
     lines.append("Stack trace:")
     lines.extend(fmt_frame_line(f) for f in d['canonical_trace'])
     causes: list[dict[str, Any]] = d.get('cause_chain') or []
@@ -271,6 +277,10 @@ def fmt_details(d: dict[str, Any]) -> str:
         frames: list[dict[str, Any]] = cause['frames']
         lines.extend(fmt_frame_line(f) for f in frames)
     return "\n".join(lines)
+
+
+def fmt_note_line(n: dict[str, Any]) -> str:
+    return f"  [{n['id']}] {fmt_timestamp(n['created_at'])} {n['author']}: {n['text']}"
 
 
 _MUTATE_VERBS = {
@@ -360,7 +370,16 @@ def build_parser() -> argparse.ArgumentParser:
                     "original message before fingerprint normalization.")
     sp_occurrences.add_argument('id', help=_ID_HELP)
     sp_occurrences.add_argument('--limit', type=int, default=None,
-                                help="maximum occurrences to return (default: 20)")
+                                help="maximum occurrences to return (default: 20, server cap: 500)")
+    sp_occurrences.add_argument('--offset', type=int, default=None,
+                                help="skip this many of the newest first")
+    sp_occurrences.add_argument('--all', action='store_true',
+                                help="page through every retained occurrence (ignores "
+                                     "--limit and --offset); with --json, one object per line")
+    sp_occurrences.add_argument('--raw', action='store_true',
+                                help="include each stored ingest payload, and print one JSON "
+                                     "object per occurrence per line (the server pages these "
+                                     "20 at a time)")
     sp_occurrences.add_argument('--json', action='store_true', help=_JSON_HELP)
 
     sp_servers = sub.add_parser(
@@ -373,8 +392,28 @@ def build_parser() -> argparse.ArgumentParser:
         sp = sub.add_parser(name, help=description, description=description)
         sp.add_argument('ids', nargs='+', metavar='id',
                         help=_ID_HELP + "; several may be given")
+        sp.add_argument('--note', default=None,
+                        help="also add this note to each group, before changing it "
+                             "(--note=TEXT for text that starts with a dash)")
         sp.add_argument('--json', action='store_true',
                         help=_JSON_HELP + " (one object per line, one line per id)")
+
+    sp_note = sub.add_parser(
+        'note', help="Add a note to a group.",
+        description="Add a note to a group, for whoever looks at it next. Notes are kept "
+                    "until the group expires; `show` lists them with their ids.")
+    sp_note.add_argument('id', help=_ID_HELP)
+    sp_note.add_argument('text', nargs='+',
+                         help="the note; several words are joined. Put -- before text "
+                              "that starts with a dash")
+    sp_note.add_argument('--json', action='store_true', help=_JSON_HELP)
+
+    sp_note_delete = sub.add_parser(
+        'note-delete', help="Delete one of a group's notes.",
+        description="Delete one of a group's notes, by the id `show` prints in brackets.")
+    sp_note_delete.add_argument('id', help=_ID_HELP)
+    sp_note_delete.add_argument('note_id', type=int, help="the note's id")
+    sp_note_delete.add_argument('--json', action='store_true', help=_JSON_HELP)
 
     sp_health = sub.add_parser(
         'health', help="Check that the server is reachable and responding.",
@@ -412,15 +451,52 @@ def _cmd_show(args: argparse.Namespace, base_url: str, timeout: int) -> int:
     return 0
 
 
+# Asked for per page by --all. The server may return fewer (it caps raw pages much
+# lower), so --all stops on an empty page, not a short one.
+_OCCURRENCES_PAGE = 500
+
+
+def _print_occurrences(occurrences: list[dict[str, Any]], args: argparse.Namespace) -> None:
+    for o in occurrences:
+        print(json.dumps(o) if args.raw or args.json else fmt_occurrence_line(o), flush=True)
+
+
 def _cmd_occurrences(args: argparse.Namespace, base_url: str, timeout: int) -> int:
     path = f'/api/groups/{quote_id(args.id)}/occurrences'
-    if args.limit is not None:
-        path += f'?{urllib.parse.urlencode({"limit": args.limit})}'
-    result = request(base_url, 'GET', path, timeout)
-    if args.json:
-        print(json.dumps(result))
+    query: dict[str, Any] = {}
+    if args.raw:
+        query['raw'] = 1
+    occurrences: list[dict[str, Any]] = []
+    if args.all:
+        # Printed page by page, so a long run shows progress and an error late on
+        # keeps what came before. Newest first, so occurrences arriving meanwhile
+        # shift later pages: drop repeated ids rather than rely on offsets alone.
+        seen: set[int] = set()
+        offset = 0
+        while True:
+            page_query = {**query, 'limit': _OCCURRENCES_PAGE, 'offset': offset}
+            page: list[dict[str, Any]] = request(
+                base_url, 'GET', f'{path}?{urllib.parse.urlencode(page_query)}', timeout,
+            )['occurrences']
+            if not page:
+                return 0
+            _print_occurrences([o for o in page if o['id'] not in seen], args)
+            seen.update(o['id'] for o in page)
+            offset += len(page)
+    else:
+        if args.limit is not None:
+            query['limit'] = args.limit
+        if args.offset is not None:
+            query['offset'] = args.offset
+        url = f'{path}?{urllib.parse.urlencode(query)}' if query else path
+        occurrences = request(base_url, 'GET', url, timeout)['occurrences']
+    if args.raw:
+        for o in occurrences:
+            print(json.dumps(o))
         return 0
-    occurrences = result['occurrences']
+    if args.json:
+        print(json.dumps({'occurrences': occurrences}))
+        return 0
     if not occurrences:
         print("No occurrences retained.")
         return 0
@@ -495,7 +571,8 @@ def _cmd_mutate(args: argparse.Namespace, base_url: str, timeout: int) -> int:
     for i, id_ in enumerate(ids):
         try:
             result = request(
-                base_url, 'POST', f'/api/groups/{quote_id(id_)}/{route}', timeout, token=token,
+                base_url, 'POST', f'/api/groups/{quote_id(id_)}/{route}', timeout,
+                body={'note': args.note} if args.note is not None else None, token=token,
             )
         except ApiError as e:
             if e.status in _ABORTING_STATUSES:
@@ -522,6 +599,31 @@ def _cmd_mutate(args: argparse.Namespace, base_url: str, timeout: int) -> int:
     return 1 if failed else 0
 
 
+def _cmd_note(args: argparse.Namespace, base_url: str, timeout: int) -> int:
+    if _require_token() is None:
+        return 1
+    result = request(base_url, 'POST', f'/api/groups/{quote_id(args.id)}/notes', timeout,
+                     body={'note': ' '.join(args.text)})
+    if args.json:
+        print(json.dumps(result))
+        return 0
+    print(f"Noted on {result['fingerprint'][:8]}:")
+    print(fmt_note_line(result['note']))
+    return 0
+
+
+def _cmd_note_delete(args: argparse.Namespace, base_url: str, timeout: int) -> int:
+    if _require_token() is None:
+        return 1
+    result = request(base_url, 'DELETE',
+                     f'/api/groups/{quote_id(args.id)}/notes/{args.note_id}', timeout)
+    if args.json:
+        print(json.dumps(result))
+        return 0
+    print(f"Deleted note {args.note_id} from {result['fingerprint'][:8]}")
+    return 0
+
+
 def _print_not_done(ids: list[str]) -> None:
     print(f"stopped; not done: {' '.join(ids)}", file=sys.stderr, flush=True)
 
@@ -534,6 +636,8 @@ _HANDLERS = {
     'health': _cmd_health,
     'mute': _cmd_mutate, 'unmute': _cmd_mutate, 'reopen': _cmd_mutate,
     'resolve': _cmd_mutate,
+    'note': _cmd_note,
+    'note-delete': _cmd_note_delete,
 }
 
 

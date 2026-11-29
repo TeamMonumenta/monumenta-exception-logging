@@ -100,6 +100,7 @@ def _make_summary(**overrides) -> GroupSummary:
         "server_counts": {"srv-1": 2},
         "owning_frame": None,
         "owning_cause_class": None,
+        "note_count": 0,
     }
     defaults.update(overrides)
     return GroupSummary(**defaults)
@@ -205,10 +206,11 @@ def test_details_to_json_muted_at_epoch_int_when_set():
 
 def test_occurrence_to_json():
     now = datetime(2024, 1, 1, tzinfo=timezone.utc)
-    o = OccurrenceSummary(timestamp=now, server="build", message="boom")
+    o = OccurrenceSummary(timestamp=now, server="build", message="boom", id=7)
     data = _occurrence_to_json(o)
-    assert data == {'timestamp': int(now.timestamp()), 'server': 'build',
+    assert data == {'id': 7, 'timestamp': int(now.timestamp()), 'server': 'build',
                     'message': 'boom', 'log_message': ''}
+    assert _occurrence_to_json(o, raw=True)['raw_event'] is None
 
 
 # ===========================================================================

@@ -206,12 +206,25 @@ def _add_token_scope(conn: sqlite3.Connection) -> None:
                  "CHECK (scope IN ('read', 'write'))")
 
 
+def _add_group_notes(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE group_notes (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id    INTEGER NOT NULL REFERENCES error_groups(id) ON DELETE CASCADE,
+            created_at  INTEGER NOT NULL,
+            author      TEXT NOT NULL,
+            text        TEXT NOT NULL
+        )""")
+    conn.execute("CREATE INDEX idx_group_notes_group ON group_notes(group_id)")
+
+
 # Each entry moves the database from version i to i+1; the first creates it. Never
 # edit or remove one: databases at every version may exist.
 _MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     _create_v1,
     _drop_fix_attempts,
     _add_token_scope,
+    _add_group_notes,
 ]
 
 SCHEMA_VERSION = len(_MIGRATIONS)
@@ -469,6 +482,10 @@ def migrate_fingerprints(
                 )
                 conn.execute(
                     "UPDATE occurrences SET group_id = ? WHERE group_id = ?",
+                    (winner['id'], row['id'])
+                )
+                conn.execute(
+                    "UPDATE group_notes SET group_id = ? WHERE group_id = ?",
                     (winner['id'], row['id'])
                 )
                 conn.execute(

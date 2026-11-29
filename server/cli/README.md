@@ -24,12 +24,14 @@ exctl [--base-url URL] [--timeout SECONDS] <command> [args...]
                      # `top` is shorthand for `list --sort recent`
                      # `new` is shorthand for `list --sort first_seen --new-within-hours 24`
   show               <id> [--json]
-  occurrences        <id> [--limit N] [--json]
+  occurrences        <id> [--limit N] [--offset N] [--all] [--raw] [--json]
   servers            [--json]
   health             [--json]
-  mute               <id> [<id>...] [--json]
-  unmute | reopen    <id> [<id>...] [--json]
-  resolve            <id> [<id>...] [--json]
+  mute               <id> [<id>...] [--note TEXT] [--json]
+  unmute | reopen    <id> [<id>...] [--note TEXT] [--json]
+  resolve            <id> [<id>...] [--note TEXT] [--json]
+  note               <id> <text...> [--json]
+  note-delete        <id> <note_id> [--json]
 ```
 
 `exctl --help` lists the commands; `exctl <command> --help` documents each flag and
@@ -39,7 +41,7 @@ its default. There is no `purge` command: purge is Discord-only (see
 `<id>` accepts either the 8-character short ID shown in group listings or the full
 64-character fingerprint, in upper or lower case. Every command but `health` needs a
 bearer token (see below), and `mute`, `unmute`/`reopen` and `resolve` need one that isn't
-read-only.
+read-only, as do `note` and `note-delete`.
 
 `mute`, `unmute`/`reopen` and `resolve` take several ids and make one API call per id,
 so one bug that fragmented into many groups can be closed in one command. An id that
@@ -78,6 +80,16 @@ exctl occurrences 95daa028 --limit 5
 exctl mute 95daa028
 exctl resolve 95daa028
 exctl resolve 95daa028 1f3c9e07 c54b6556   # one bug, several groups
+exctl resolve 95daa028 --note "fix: monumenta-plugins #6931"
+
+# Notes for whoever looks next; `show` lists them with their ids
+exctl note 95daa028 cause: the effect set can be empty here
+exctl note 95daa028 -- -1 in the slot index is the bug   # -- before text starting with a dash
+exctl note-delete 95daa028 12
+
+# Every retained occurrence with its original payload, one JSON object per line,
+# printed page by page (raw pages are 20 occurrences; --all ignores --limit and --offset)
+exctl occurrences 95daa028 --all --raw > /tmp/95daa028.jsonl
 ```
 
 ## Reaching the server
@@ -97,8 +109,8 @@ configured proxy can't make a reachable server look unreachable.
 
 Every command but `health` sends a bearer token that proves which Discord account you
 are. Run `/api-token create` in Discord, optionally with a `lifetime_hours` argument
-(30 days by default, at most a year) and `read_only:True` for a token that can't mute or
-resolve. It replies ephemerally with a token, shown once, and its expiry. Set it as
+(30 days by default, at most a year) and `read_only:True` for a token that can only read:
+no muting, resolving or notes. It replies ephemerally with a token, shown once, and its expiry. Set it as
 `$EXCTL_API_TOKEN`:
 
 ```bash
@@ -110,7 +122,7 @@ There is deliberately no `--token` flag: a token is a secret, and a CLI argument
 would land it in shell history and in any other process's view of `ps`.
 
 Every mutation is attributed to your resolved Discord display name (`muted_by`/
-`resolved_by` in the group JSON). Lost or leaked a token? Run `/api-token revoke`
+`resolved_by` in the group JSON, and each note's `author`). Lost or leaked a token? Run `/api-token revoke`
 in Discord to invalidate every token you've minted.
 
 <!-- TODO(docs): this file documents usage but not output formats. A docs pass should add

@@ -13,6 +13,7 @@ import json
 import secrets
 import sqlite3
 import time
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -58,6 +59,15 @@ class GroupSummary:
     # _row_to_summary that forgets the trace/cause columns fails loudly.
     owning_frame: Optional[FrameSummary]
     owning_cause_class: Optional[str]
+    note_count: int
+
+
+@dataclass
+class NoteSummary:
+    id: int
+    created_at: datetime
+    author: str
+    text: str
 
 
 @dataclass
@@ -72,7 +82,10 @@ class OccurrenceSummary:
     timestamp: datetime
     server: str
     message: str
+    id: int
     log_message: str = ''  # raw log message accompanying the throwable
+    # The original ingest payload, when stored and asked for (see SCHEMA.md, raw_event).
+    raw_event: Optional[dict[str, Any]] = None
 
 
 @dataclass
@@ -102,6 +115,20 @@ class GroupDetails:
     muted_at: Optional[datetime] = None
     resolved_by: Optional[str] = None
     resolved_at: Optional[datetime] = None
+    notes: list[NoteSummary] = field(default_factory=list[NoteSummary])  # oldest first
+
+
+# Longest note accepted, so that one fits in a Discord message with room to spare.
+MAX_NOTE_LENGTH = 1500
+
+# Most occurrences per page with raw payloads. The 64 KB raw_event cap is on the
+# compressed size, and a deep stack trace compresses well: one payload can expand to
+# 140 KB or more, and a page of 500 was measured at 290 MB of memory, blocking the
+# event loop for seconds.
+RAW_OCCURRENCES_MAX_LIMIT = 20
+
+# Offsets past this find nothing anyway, and SQLite refuses integers past 64 bits.
+_MAX_OFFSET = 1_000_000_000
 
 
 # --- Stateless helpers ---
@@ -177,7 +204,7 @@ def _owning_frame(
 
 def _row_to_summary(
     row: sqlite3.Row, recent_count: int, server_counts: dict[str, int],
-    app_packages: list[str],
+    app_packages: list[str], note_count: int,
 ) -> GroupSummary:
     """Build a GroupSummary. Every SELECT feeding this must include canonical_trace
     and cause_chain alongside the plain group columns; sqlite3.Row raises IndexError
@@ -195,6 +222,7 @@ def _row_to_summary(
         server_counts=server_counts,
         owning_frame=owning_frame,
         owning_cause_class=owning_cause_class,
+        note_count=note_count,
     )
 
 
@@ -307,11 +335,13 @@ class Tracker:
                LIMIT ?""",
             (cutoff, limit)
         ).fetchall()
+        note_counts = self._note_counts([r['id'] for r in rows])
         result: list[GroupSummary] = []
         for row in rows:
             server_counts = self._get_server_counts(row['id'], cutoff)
             result.append(_row_to_summary(
-                row, row['recent_count'], server_counts, self._config.app_packages))
+                row, row['recent_count'], server_counts, self._config.app_packages,
+                note_counts.get(row['id'], 0)))
         return result
 
     def get_new_groups(self, hours: int = 24, before: Optional[int] = None) -> list[GroupSummary]:
@@ -350,6 +380,7 @@ class Tracker:
                    ORDER BY first_seen DESC""",
                 (cutoff, end)
             ).fetchall()
+        note_counts = self._note_counts([r['id'] for r in rows])
         result: list[GroupSummary] = []
         for row in rows:
             recent_count_row = self._conn.execute(
@@ -360,7 +391,8 @@ class Tracker:
             ).fetchone()
             server_counts = self._get_server_counts(row['id'], cutoff)
             result.append(_row_to_summary(
-                row, recent_count_row['cnt'], server_counts, self._config.app_packages))
+                row, recent_count_row['cnt'], server_counts, self._config.app_packages,
+                note_counts.get(row['id'], 0)))
         return result
 
     def get_group_details(self, fingerprint: str) -> Optional[GroupDetails]:
@@ -436,7 +468,60 @@ class Tracker:
             muted_at=_ts_to_dt(row['muted_at']) if row['muted_at'] is not None else None,
             resolved_by=row['resolved_by'],
             resolved_at=_ts_to_dt(row['resolved_at']) if row['resolved_at'] is not None else None,
+            notes=self._notes(group_id),
         )
+
+    # --- Notes ---
+
+    def _notes(self, group_id: int) -> list[NoteSummary]:
+        rows = self._conn.execute(
+            "SELECT id, created_at, author, text FROM group_notes "
+            "WHERE group_id = ? ORDER BY id", (group_id,)
+        ).fetchall()
+        return [NoteSummary(id=r['id'], created_at=_ts_to_dt(r['created_at']),
+                            author=r['author'], text=r['text']) for r in rows]
+
+    def _note_counts(self, group_ids: list[int]) -> dict[int, int]:
+        if not group_ids:
+            return {}
+        placeholders = ','.join('?' * len(group_ids))
+        rows = self._conn.execute(
+            f"SELECT group_id, COUNT(*) AS cnt FROM group_notes "
+            f"WHERE group_id IN ({placeholders}) GROUP BY group_id", group_ids
+        ).fetchall()
+        return {r['group_id']: r['cnt'] for r in rows}
+
+    def add_note(self, fingerprint: str, author: str, text: str) -> Optional[NoteSummary]:
+        """Append a note to a group. Returns None if the group doesn't exist.
+
+        Notes are free text for whoever triages next (the convention for what goes in
+        them is the triage process's, not the tracker's). Each is its own row, so adding
+        one never rewrites another. Raises ValueError for an empty note, or one longer
+        than MAX_NOTE_LENGTH.
+        """
+        text = text.strip()
+        if not text:
+            raise ValueError("note is empty")
+        if len(text) > MAX_NOTE_LENGTH:
+            raise ValueError(f"note is longer than {MAX_NOTE_LENGTH} characters")
+        now = int(time.time())
+        with self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO group_notes (group_id, created_at, author, text) "
+                "SELECT id, ?, ?, ? FROM error_groups WHERE fingerprint = ?",
+                (now, author, text, fingerprint))
+        if cur.rowcount == 0 or cur.lastrowid is None:
+            return None
+        return NoteSummary(id=cur.lastrowid, created_at=_ts_to_dt(now), author=author, text=text)
+
+    def delete_note(self, fingerprint: str, note_id: int) -> bool:
+        """Delete one of a group's notes. Returns False if the group has no such note."""
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM group_notes WHERE id = ? AND group_id = "
+                "(SELECT id FROM error_groups WHERE fingerprint = ?)",
+                (note_id, fingerprint))
+        return cur.rowcount > 0
 
     def get_groups_for_server(
         self, server_id: str, limit: int = 20, window_hours: int = 24
@@ -457,11 +542,13 @@ class Tracker:
                LIMIT ?""",
             (server_id, cutoff, limit)
         ).fetchall()
+        note_counts = self._note_counts([r['id'] for r in rows])
         result: list[GroupSummary] = []
         for row in rows:
             server_counts = self._get_server_counts(row['id'], cutoff)
             result.append(_row_to_summary(
-                row, row['recent_count'], server_counts, self._config.app_packages))
+                row, row['recent_count'], server_counts, self._config.app_packages,
+                note_counts.get(row['id'], 0)))
         return result
 
     def search_groups(self, query: str, limit: int = 20, window_hours: int = 24) -> list[GroupSummary]:
@@ -486,6 +573,7 @@ class Tracker:
                LIMIT ?""",
             (*search_params, limit)
         ).fetchall()
+        note_counts = self._note_counts([r['id'] for r in rows])
         result: list[GroupSummary] = []
         for row in rows:
             recent_count_row = self._conn.execute(
@@ -496,7 +584,8 @@ class Tracker:
             ).fetchone()
             server_counts = self._get_server_counts(row['id'], cutoff)
             result.append(_row_to_summary(
-                row, recent_count_row['cnt'], server_counts, self._config.app_packages))
+                row, recent_count_row['cnt'], server_counts, self._config.app_packages,
+                note_counts.get(row['id'], 0)))
         return result
 
     def _get_groups_by_status(self, status: str, limit: int, window_hours: int) -> list[GroupSummary]:
@@ -511,6 +600,7 @@ class Tracker:
                LIMIT ?""",
             (status, limit)
         ).fetchall()
+        note_counts = self._note_counts([r['id'] for r in rows])
         result: list[GroupSummary] = []
         for row in rows:
             recent_count_row = self._conn.execute(
@@ -521,7 +611,8 @@ class Tracker:
             ).fetchone()
             server_counts = self._get_server_counts(row['id'], cutoff)
             result.append(_row_to_summary(
-                row, recent_count_row['cnt'], server_counts, self._config.app_packages))
+                row, recent_count_row['cnt'], server_counts, self._config.app_packages,
+                note_counts.get(row['id'], 0)))
         return result
 
     def get_muted_groups(self, limit: int = 20, window_hours: int = 24) -> list[GroupSummary]:
@@ -636,7 +727,7 @@ class Tracker:
         if new_within_hours is not None:
             new_within_hours = _clamp_int(new_within_hours, 0, max_window)
         limit = _clamp_int(limit, 0, _LIST_GROUPS_MAX_LIMIT)
-        offset = max(0, offset)
+        offset = _clamp_int(offset, 0, _MAX_OFFSET)
 
         where_sql, params = self._list_groups_where(status, server, search, new_within_hours)
         cutoff = int(time.time()) - window_hours * 3600
@@ -671,11 +762,12 @@ class Tracker:
 
         group_ids = [row['id'] for row in rows]
         recent_counts, server_counts = self._batch_group_aggregates(group_ids, cutoff)
+        note_counts = self._note_counts(group_ids)
 
         return [
             _row_to_summary(
                 row, recent_counts.get(row['id'], 0), server_counts.get(row['id'], {}),
-                self._config.app_packages,
+                self._config.app_packages, note_counts.get(row['id'], 0),
             )
             for row in rows
         ]
@@ -702,24 +794,39 @@ class Tracker:
         ).fetchone()
         return int(row['cnt'])
 
-    def get_recent_occurrences(self, fingerprint: str, limit: int = 20) -> list[OccurrenceSummary]:
-        """Return the most recent raw occurrences for a group, newest first."""
+    def get_recent_occurrences(
+        self, fingerprint: str, limit: int = 20, offset: int = 0, raw: bool = False,
+    ) -> list[OccurrenceSummary]:
+        """Return a group's retained occurrences, newest first.
+
+        `raw` adds each one's original ingest payload, decompressed, where it was stored
+        (see SCHEMA.md, raw_event); it is what a regrouping has to recompute from. Paging
+        is by `offset`, tie-broken by id so pages are stable while nothing arrives; a
+        caller paging through a busy group should drop ids it has already seen.
+        """
         group_row = self._conn.execute(
             "SELECT id FROM error_groups WHERE fingerprint = ?", (fingerprint,)
         ).fetchone()
         if group_row is None:
             return []
-        limit = _clamp_int(limit, 0, _LIST_GROUPS_MAX_LIMIT)
+        limit = _clamp_int(limit, 0, RAW_OCCURRENCES_MAX_LIMIT if raw else _LIST_GROUPS_MAX_LIMIT)
+        offset = _clamp_int(offset, 0, _MAX_OFFSET)
+        raw_column = ", raw_event" if raw else ""
         rows = self._conn.execute(
-            "SELECT timestamp, server, message, log_message FROM occurrences "
-            "WHERE group_id = ? ORDER BY timestamp DESC LIMIT ?",
-            (group_row['id'], limit)
+            f"SELECT id, timestamp, server, message, log_message{raw_column} FROM occurrences "
+            "WHERE group_id = ? ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?",
+            (group_row['id'], limit, offset)
         ).fetchall()
-        return [
-            OccurrenceSummary(timestamp=_ts_to_dt(row['timestamp']), server=row['server'],
-                               message=row['message'], log_message=row['log_message'])
-            for row in rows
-        ]
+        result: list[OccurrenceSummary] = []
+        for row in rows:
+            raw_event: Optional[dict[str, Any]] = None
+            if raw and row['raw_event'] is not None:
+                raw_event = json.loads(zlib.decompress(row['raw_event']))
+            result.append(OccurrenceSummary(
+                timestamp=_ts_to_dt(row['timestamp']), server=row['server'],
+                message=row['message'], log_message=row['log_message'],
+                id=row['id'], raw_event=raw_event))
+        return result
 
     def get_distinct_servers(self) -> list[str]:
         """Return every server that has ever contributed an occurrence, sorted.

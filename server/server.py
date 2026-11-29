@@ -2,19 +2,20 @@
 # Copyright (C) 2026 Byron Marohn
 import asyncio
 import hmac
+import json
 import logging
 import os
 import signal
 import sys
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 from pydantic import ValidationError
 from quart import Quart, g, jsonify, request
 from werkzeug.exceptions import HTTPException, InternalServerError
 
 from tracker.api import (
-    ApiToken, CauseSummary, FrameSummary, GroupDetails, GroupSummary, OccurrenceSummary,
-    Tracker,
+    MAX_NOTE_LENGTH, ApiToken, CauseSummary, FrameSummary, GroupDetails, GroupSummary,
+    NoteSummary, OccurrenceSummary, Tracker,
 )
 from tracker.config import from_env
 from tracker.ingest import IngestEvent, parse_event
@@ -91,6 +92,7 @@ def _summary_to_json(g: GroupSummary) -> dict[str, Any]:
         'server_counts': g.server_counts,
         'owning_frame': _frame_to_json(g.owning_frame) if g.owning_frame is not None else None,
         'owning_cause_class': g.owning_cause_class,
+        'note_count': g.note_count,
     }
 
 
@@ -119,16 +121,30 @@ def _details_to_json(d: GroupDetails) -> dict[str, Any]:
         'muted_at': int(d.muted_at.timestamp()) if d.muted_at is not None else None,
         'resolved_by': d.resolved_by,
         'resolved_at': int(d.resolved_at.timestamp()) if d.resolved_at is not None else None,
+        'notes': [_note_to_json(n) for n in d.notes],
     }
 
 
-def _occurrence_to_json(o: OccurrenceSummary) -> dict[str, Any]:
+def _note_to_json(n: NoteSummary) -> dict[str, Any]:
     return {
+        'id': n.id,
+        'created_at': int(n.created_at.timestamp()),
+        'author': n.author,
+        'text': n.text,
+    }
+
+
+def _occurrence_to_json(o: OccurrenceSummary, raw: bool = False) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        'id': o.id,
         'timestamp': int(o.timestamp.timestamp()),
         'server': o.server,
         'message': o.message,
         'log_message': o.log_message,
     }
+    if raw:
+        result['raw_event'] = o.raw_event
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +203,15 @@ def _authenticate(tracker: Tracker) -> "ApiToken | tuple[Any, int, dict[str, str
     if info is None:
         return jsonify({'error': 'invalid or expired token'}), 401, auth_header
     return info
+
+
+def _note_error(note: Any) -> Optional[str]:
+    """Why a note from a request body can't be stored, or None if it can."""
+    if not isinstance(note, str) or not note.strip():
+        return 'note must be non-empty text'
+    if len(note.strip()) > MAX_NOTE_LENGTH:
+        return f'note is longer than {MAX_NOTE_LENGTH} characters'
+    return None
 
 
 def _caller() -> ApiToken:
@@ -336,48 +361,98 @@ def create_api_app(tracker: Tracker, bot: Optional["ExceptionBot"] = None) -> Qu
         if fingerprint is None:
             return jsonify({'error': 'group not found'}), 404
         limit = _parse_int(request.args.get('limit'), 20)
-        if limit is _INT_PARSE_ERROR:
-            return jsonify({'error': 'limit must be an integer'}), 400
-        occurrences = tracker.get_recent_occurrences(fingerprint, limit=limit)
+        offset = _parse_int(request.args.get('offset'), 0)
+        if _INT_PARSE_ERROR in (limit, offset):
+            return jsonify({'error': 'limit and offset must be integers'}), 400
+        raw = request.args.get('raw', '') in ('1', 'true')
+        occurrences = tracker.get_recent_occurrences(
+            fingerprint, limit=limit, offset=offset, raw=raw)
         # Wrapped in an object rather than returned as a bare array, matching
-        # /api/groups and /api/servers. A top-level array leaves no room to add
-        # paging metadata later without breaking every existing consumer.
-        return jsonify({'occurrences': [_occurrence_to_json(o) for o in occurrences]})
+        # /api/groups and /api/servers.
+        return jsonify({'occurrences': [_occurrence_to_json(o, raw) for o in occurrences]})
 
     @app.get('/api/servers')
     async def api_list_servers():
         return jsonify({'servers': tracker.get_distinct_servers()})
 
-    @app.post('/api/groups/<group_id>/mute')
-    async def api_mute_group(group_id: str):
+    async def _note_from_body() -> "str | None | tuple[Any, int]":
+        """The optional `note` in a mutation's JSON body: the text, None when there is
+        none, or a 400 response when it is unusable."""
+        raw = await request.get_data(as_text=True)
+        if not raw.strip():
+            return None
+        note: Any = None
+        try:
+            body: Any = json.loads(raw)
+        except ValueError:
+            # Not "no note": a caller that meant to send one would lose it silently.
+            error = 'expected a JSON body'
+        else:
+            if isinstance(body, dict):
+                note = cast(dict[str, Any], body).get('note')
+                error = _note_error(note) if note is not None else None
+            else:
+                error = 'expected a JSON object'
+        if error is not None:
+            return jsonify({'error': error}), 400
+        return note
+
+    async def _change_status(group_id: str, change: Callable[[str, str], Any]):
+        """mute, unmute and resolve: an optional note first, then the change."""
         fingerprint = _resolve_fingerprint(tracker, group_id)
         if fingerprint is None:
             return jsonify({'error': 'group not found'}), 404
-        discord_id = _caller().discord_id
-        tracker.mute_group(fingerprint, actor=await _resolve_actor(discord_id))
+        note = await _note_from_body()
+        if isinstance(note, tuple):
+            return note
+        actor = await _resolve_actor(_caller().discord_id)
+        if note is not None:
+            tracker.add_note(fingerprint, actor, note)
+        change(fingerprint, actor)
         _dispatch_discord_edit(fingerprint)
         return _mutated_group_response(fingerprint)
+
+    @app.post('/api/groups/<group_id>/mute')
+    async def api_mute_group(group_id: str):
+        return await _change_status(group_id, lambda fp, actor: tracker.mute_group(fp, actor=actor))
 
     @app.post('/api/groups/<group_id>/unmute')
     async def api_unmute_group(group_id: str):
         # Also un-resolves, matching /unmute's existing "always unmutes" semantics
         # (README.md); unmute_group clears both mute and resolve attribution.
-        fingerprint = _resolve_fingerprint(tracker, group_id)
-        if fingerprint is None:
-            return jsonify({'error': 'group not found'}), 404
-        discord_id = _caller().discord_id
-        tracker.unmute_group(fingerprint, actor=await _resolve_actor(discord_id))
-        _dispatch_discord_edit(fingerprint)
-        return _mutated_group_response(fingerprint)
+        return await _change_status(
+            group_id, lambda fp, actor: tracker.unmute_group(fp, actor=actor))
 
     @app.post('/api/groups/<group_id>/resolve')
     async def api_resolve_group(group_id: str):
+        return await _change_status(
+            group_id, lambda fp, actor: tracker.resolve_group(fp, actor=actor))
+
+    @app.post('/api/groups/<group_id>/notes')
+    async def api_add_note(group_id: str):
         fingerprint = _resolve_fingerprint(tracker, group_id)
         if fingerprint is None:
             return jsonify({'error': 'group not found'}), 404
-        discord_id = _caller().discord_id
-        tracker.resolve_group(fingerprint, actor=await _resolve_actor(discord_id))
-        _dispatch_discord_edit(fingerprint)
+        note = await _note_from_body()
+        if isinstance(note, tuple):
+            return note
+        if note is None:
+            return jsonify({'error': 'expected {"note": "..."}'}), 400
+        added = tracker.add_note(fingerprint, await _resolve_actor(_caller().discord_id), note)
+        if added is None:
+            return jsonify({'error': 'group not found'}), 404
+        response, status = _mutated_group_response(fingerprint)
+        if status == 200:
+            response = jsonify({**await response.get_json(), 'note': _note_to_json(added)})
+        return response, status
+
+    @app.delete('/api/groups/<group_id>/notes/<int:note_id>')
+    async def api_delete_note(group_id: str, note_id: int):
+        fingerprint = _resolve_fingerprint(tracker, group_id)
+        if fingerprint is None:
+            return jsonify({'error': 'group not found'}), 404
+        if not tracker.delete_note(fingerprint, note_id):
+            return jsonify({'error': 'this group has no such note'}), 404
         return _mutated_group_response(fingerprint)
 
     # Quart's default error pages are HTML. For /api/* that means a typo'd path or an
