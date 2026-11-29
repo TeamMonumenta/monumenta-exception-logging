@@ -136,21 +136,8 @@ def test_parser_status_mutations_take_one_or_more_ids():
             parser.parse_args([cmd])
 
 
-def test_parser_fix_takes_exactly_one_id():
-    parser = exctl.build_parser()
-    assert parser.parse_args(['fix', 'deadbeef']).id == 'deadbeef'
-    with pytest.raises(SystemExit):
-        parser.parse_args(['fix', 'a', 'b'])
-
-
 def test_dedupe_ids_is_case_insensitive_and_keeps_order():
     assert exctl.dedupe_ids(['b', 'A', 'a', 'B', 'c']) == ['b', 'A', 'c']
-
-
-def test_parser_fix_status_takes_job_id():
-    parser = exctl.build_parser()
-    args = parser.parse_args(['fix-status', 'some-job-id'])
-    assert args.job_id == 'some-job-id'
 
 
 def test_parser_global_flags():
@@ -364,33 +351,6 @@ def test_fmt_details_includes_stack_trace():
     assert "at com.example.Foo.bar(Foo.java:1)" in text
 
 
-def test_fmt_fix_attempt_pending():
-    a = {
-        'job_id': 'j1', 'status': 'pending',
-        'queued_at': 1700000000, 'started_at': None, 'completed_at': None,
-        'message': None, 'summary': None, 'pr_url': None,
-    }
-    text = exctl.fmt_fix_attempt(a)
-    assert "Job: j1" in text
-    assert "Status: pending" in text
-    assert "Started:" not in text
-    assert "PR:" not in text
-
-
-def test_fmt_fix_attempt_completed():
-    a = {
-        'job_id': 'j1', 'status': 'success',
-        'queued_at': 1700000000, 'started_at': 1700000010, 'completed_at': 1700000020,
-        'message': 'Fixed!', 'summary': 'Added a null check',
-        'pr_url': 'https://github.com/example/repo/pull/1',
-    }
-    text = exctl.fmt_fix_attempt(a)
-    assert "Started:" in text
-    assert "Completed:" in text
-    assert "Message: Fixed!" in text
-    assert "PR: https://github.com/example/repo/pull/1" in text
-
-
 # ===========================================================================
 # fmt_list_footer / quote_id
 # ===========================================================================
@@ -435,12 +395,12 @@ def _request_raising(exc):
 
 
 def test_request_surfaces_server_error_message(monkeypatch):
-    err = _http_error(409, b'{"error": "a fix attempt is already active for this group"}')
+    err = _http_error(404, b'{"error": "group not found"}')
     monkeypatch.setattr(OPENER, 'open', _request_raising(err))
     with pytest.raises(exctl.ApiError) as excinfo:
-        exctl.request("http://x", "POST", "/api/groups/abc/fix", 5)
-    assert str(excinfo.value) == "a fix attempt is already active for this group"
-    assert excinfo.value.status == 409
+        exctl.request("http://x", "POST", "/api/groups/abc/mute", 5)
+    assert str(excinfo.value) == "group not found"
+    assert excinfo.value.status == 404
 
 
 def test_request_falls_back_to_status_when_body_is_not_json(monkeypatch):
@@ -576,19 +536,6 @@ def test_occurrences_passes_limit(monkeypatch, capsys):
     assert HANDLERS['occurrences'](args, "http://x", 30) == 0
     assert calls[0][2] == '/api/groups/deadbeef/occurrences?limit=5'
     assert 'No occurrences retained.' in capsys.readouterr().out
-
-
-def test_fix_history_reads_the_envelope(monkeypatch, capsys):
-    response = {'fix_attempts': [{
-        'job_id': 'j1', 'status': 'success',
-        'queued_at': 1700000000, 'started_at': None, 'completed_at': None,
-        'message': 'done', 'summary': None, 'pr_url': None,
-    }]}
-    fake, _calls = _capture_request(response)
-    monkeypatch.setattr(exctl, 'request', fake)
-    args = exctl.build_parser().parse_args(['fix-history', 'deadbeef'])
-    assert HANDLERS['fix-history'](args, "http://x", 30) == 0
-    assert 'Job: j1' in capsys.readouterr().out
 
 
 def test_mutate_requires_a_token(monkeypatch, capsys):
@@ -775,20 +722,3 @@ def test_resolve_json_with_a_failure_keeps_stdout_clean(monkeypatch, capsys):
     assert exctl.main(['resolve', 'aaaaaaaa', 'bbbbbbbb', '--json']) == 1
     lines = capsys.readouterr().out.splitlines()
     assert [json.loads(line)['fingerprint'][:8] for line in lines] == ['aaaaaaaa']
-
-
-def test_fix_prints_the_job_id(monkeypatch, capsys):
-    calls: list[str] = []
-
-    def _fake(base_url, method, path, timeout, body=None, token=None):
-        # pylint: disable=unused-argument
-        calls.append(path)
-        return {'job_id': 'job-1'}
-
-    monkeypatch.setattr(exctl, 'request', _fake)
-    monkeypatch.setenv('EXCTL_API_TOKEN', 'tok')
-    assert exctl.main(['fix', 'deadbeef']) == 0
-    assert calls == ['/api/groups/deadbeef/fix']
-    assert capsys.readouterr().out == 'Fix requested for deadbeef: job job-1\n'
-    assert exctl.main(['fix', 'deadbeef', '--json']) == 0
-    assert json.loads(capsys.readouterr().out) == {'job_id': 'job-1'}

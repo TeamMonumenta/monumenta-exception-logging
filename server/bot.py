@@ -15,10 +15,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from tracker.api import (
-    FixAttemptStatus, FrameSummary, GroupDetails, GroupSummary, Tracker,
-)
-from tracker.chisel import FixRequestOutcome, fmt_frame, request_fix
+from tracker.api import FrameSummary, GroupDetails, GroupSummary, Tracker
 from tracker.config import TrackerConfig
 
 logger = logging.getLogger(__name__)
@@ -36,6 +33,11 @@ _EMOJI_QUESTION = "\u2753"    # :question:
 # ---------------------------------------------------------------------------
 # Message formatting
 # ---------------------------------------------------------------------------
+
+def _fmt_frame(frame: FrameSummary) -> str:
+    file_info = f"{frame.file}:{frame.line}" if frame.file else "Unknown"
+    return f"  at {frame.class_name}.{frame.method}({file_info})"
+
 
 def _build_frames_block(frame_lines: list[str], available: int) -> str:
     """Return frame text that fits within *available* characters.
@@ -97,7 +99,7 @@ def format_exception_message(details: GroupDetails, max_len: int = _MAX_MSG_LEN)
     if details.message_template:
         exc_line += f": {details.message_template}"
 
-    frame_lines = [fmt_frame(f) for f in details.canonical_trace]
+    frame_lines = [_fmt_frame(f) for f in details.canonical_trace]
 
     if details.status == "muted" and details.muted_at is not None:
         ts = int(details.muted_at.timestamp())
@@ -283,7 +285,7 @@ def _fmt_cause_chain_lines(details: GroupDetails) -> list[str]:
         lines.append(f"**Caused by:** {_inline_code(header)}")
         shared = _shared_tail(cause.frames, enclosing)
         unique = cause.frames[:len(cause.frames) - shared]
-        lines += [fmt_frame(f) for f in unique[:_MAX_CAUSE_FRAMES_SHOWN]]
+        lines += [_fmt_frame(f) for f in unique[:_MAX_CAUSE_FRAMES_SHOWN]]
         hidden = shared + max(0, len(unique) - _MAX_CAUSE_FRAMES_SHOWN)
         if hidden:
             lines.append(f"  ... {hidden} more")
@@ -310,7 +312,7 @@ def _fmt_details_lines(details: GroupDetails) -> list[str]:
     # Paper's "Could not pass event X to Monumenta v11.88.1".
     if details.latest_log_message and details.latest_log_message != details.latest_message:
         lines.append(f"Logged as: {_inline_code(details.latest_log_message)}")
-    lines += ["**Stack trace:**"] + [fmt_frame(f) for f in details.canonical_trace]
+    lines += ["**Stack trace:**"] + [_fmt_frame(f) for f in details.canonical_trace]
     lines += _fmt_cause_chain_lines(details)
     if details.status == "muted" and details.muted_by:
         ts = int(details.muted_at.timestamp()) if details.muted_at else 0
@@ -318,23 +320,6 @@ def _fmt_details_lines(details: GroupDetails) -> list[str]:
     if details.status == "resolved" and details.resolved_by:
         ts = int(details.resolved_at.timestamp()) if details.resolved_at else 0
         lines.insert(1, f"Resolved by {details.resolved_by} on <t:{ts}:f>")
-    return lines
-
-
-def _fmt_fix_history_lines(short_id: str, attempts: list[FixAttemptStatus]) -> list[str]:
-    """Build the line list for a group's fix-attempt history response."""
-    lines = [f"**Fix history: `{short_id}`**"]
-    if not attempts:
-        lines.append("No fix attempts.")
-        return lines
-    for a in attempts:
-        ts = int(a.queued_at.timestamp())
-        # The full job ID, since that's what `exctl fix-status`/`fix-cancel` take.
-        lines.append(f"`{a.job_id}` [{a.status}] - queued <t:{ts}:f>")
-        if a.message:
-            lines.append(f"  {a.message}")
-        if a.pr_url:
-            lines.append(f"  {a.pr_url}")
     return lines
 
 
@@ -402,14 +387,6 @@ class ExceptionBot(commands.Bot):
         # loop; new activity on the group sets it again and the retries resume.
         self._edit_failures: dict[str, int] = {}
         cfg = config or TrackerConfig()
-        self._chisel_public_url: Optional[str] = cfg.chisel_public_url
-        self._chisel_fix_prompt_path: str = cfg.chisel_fix_prompt_path
-        self._chisel_allowed_users: list[str] = cfg.chisel_allowed_users
-        self._reaction_fix_request: str = cfg.reaction_fix_request
-        self._reaction_fix_working: str = cfg.reaction_fix_working
-        self._reaction_fix_success: str = cfg.reaction_fix_success
-        self._reaction_fix_failure: str = cfg.reaction_fix_failure
-        self._reaction_fix_declined: str = cfg.reaction_fix_declined
         self._purge_allowed_users: list[str] = cfg.purge_allowed_users
         self._api_token_default_ttl_hours: int = cfg.api_token_default_ttl_hours
         self._api_token_max_ttl_hours: int = cfg.api_token_max_ttl_hours
@@ -595,20 +572,16 @@ class ExceptionBot(commands.Bot):
     # --- Reaction handlers ---
 
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
-        """Mute, resolve, show details, or queue a fix based on the reaction emoji."""
+        """Mute, resolve, or show details based on the reaction emoji."""
         if payload.channel_id != self.channel_id:
             return
         if self.user and payload.user_id == self.user.id:
             return
         emoji = payload.emoji.name
-        known = (_EMOJI_MUTE, _EMOJI_RESOLVE, _EMOJI_QUESTION, self._reaction_fix_request)
-        if emoji not in known:
+        if emoji not in (_EMOJI_MUTE, _EMOJI_RESOLVE, _EMOJI_QUESTION):
             return
         fingerprint = self.tracker.get_fingerprint_by_discord_message_id(str(payload.message_id))
         if fingerprint is None:
-            return
-        if emoji == self._reaction_fix_request:
-            await self._handle_fix_request_reaction(payload, fingerprint)
             return
         if emoji == _EMOJI_QUESTION:
             await self._handle_question_reaction(payload, fingerprint)
@@ -669,112 +642,6 @@ class ExceptionBot(commands.Bot):
                 "Failed to remove :question: reaction on message %d", payload.message_id
             )
 
-    async def _handle_fix_request_reaction(
-        self, payload: discord.RawReactionActionEvent, fingerprint: str
-    ) -> None:
-        """Queue a Chisel fix attempt and swap the trigger reaction to the working emoji.
-
-        The wrench reaction is always removed regardless of whether the job is accepted,
-        so it cannot linger on the message after a bot restart.
-        """
-        if not self._chisel_public_url:
-            return
-
-        # If an allowed-users list is configured, silently ignore unauthorised users.
-        # The wrench is still removed below so no lingering reaction is left.
-        user_allowed = (
-            not self._chisel_allowed_users
-            or str(payload.user_id) in self._chisel_allowed_users
-        )
-
-        job_queued = False
-        if not user_allowed:
-            pass  # fall through to wrench removal
-        else:
-            result = request_fix(
-                self.tracker, fingerprint, str(payload.user_id),
-                self._chisel_public_url, self._chisel_fix_prompt_path,
-            )
-            if result.outcome == FixRequestOutcome.QUEUED:
-                job_queued = True
-                logger.info(
-                    "Fix attempt queued: job %s for group %s by user %d",
-                    result.job_id, fingerprint[:8], payload.user_id,
-                )
-            elif result.outcome == FixRequestOutcome.ALREADY_ACTIVE:
-                logger.info(
-                    "Fix request ignored: active fix attempt already exists for %s",
-                    fingerprint[:8],
-                )
-            elif result.outcome == FixRequestOutcome.TEMPLATE_UNREADABLE:
-                logger.error(
-                    "Could not read fix prompt template: %s", self._chisel_fix_prompt_path
-                )
-            # NOT_CONFIGURED can't happen here (checked above); GROUP_NOT_FOUND is a
-            # silent no-op, matching prior behavior when get_group_details() returned None.
-
-        # Always remove the wrench reaction so it cannot linger after a restart.
-        channel = await self._get_channel()
-        if channel is None:
-            return
-        try:
-            message = await channel.fetch_message(payload.message_id)
-            react_user: Optional[discord.User | discord.Member] = None
-            if payload.member is not None:
-                react_user = payload.member
-            else:
-                try:
-                    react_user = await self.fetch_user(payload.user_id)
-                except discord.DiscordException:
-                    logger.warning(
-                        "Could not fetch user %d to remove fix reaction", payload.user_id
-                    )
-            if react_user is not None:
-                try:
-                    await message.remove_reaction(self._reaction_fix_request, react_user)
-                except discord.Forbidden:
-                    logger.warning(
-                        "No permission to remove fix reaction on message %d",
-                        payload.message_id,
-                    )
-                except discord.DiscordException:
-                    logger.exception(
-                        "Failed to remove fix reaction on message %d", payload.message_id
-                    )
-            if job_queued and self._reaction_fix_working:
-                await message.add_reaction(self._reaction_fix_working)
-        except discord.DiscordException:
-            logger.exception(
-                "Failed to update reactions for fix request on message %d", payload.message_id
-            )
-
-    async def add_fix_working_reaction(self, fingerprint: str) -> None:
-        """Mark a group's channel message as having a fix in flight.
-
-        The :wrench: reaction handler does this inline as part of its reaction swap
-        (see _handle_fix_request_reaction). A fix requested through
-        POST /api/groups/<id>/fix has no reaction to swap, so the API route calls this
-        instead - otherwise channel watchers would see the outcome emoji appear with no
-        prior sign that anything was running, and on_fix_attempt_completed would be
-        removing a working reaction that was never added.
-        """
-        if not self._reaction_fix_working:
-            return
-        message_id = self.tracker.get_discord_message_id(fingerprint)
-        if message_id is None:
-            return
-        channel = await self._get_channel()
-        if channel is None:
-            return
-        try:
-            message = await channel.fetch_message(int(message_id))
-            await message.add_reaction(self._reaction_fix_working)
-        except discord.DiscordException:
-            logger.exception(
-                "Failed to add working reaction for API fix request on group %s",
-                fingerprint[:8],
-            )
-
     async def resolve_display_name(self, discord_id: str) -> str:
         """Resolve a Discord user ID to a display name: the guild member's
         nickname-aware display name, falling back to the account's global display
@@ -800,103 +667,6 @@ class ExceptionBot(commands.Bot):
             return user.display_name
         except discord.DiscordException:
             return discord_id
-
-    async def on_fix_attempt_completed(
-        self,
-        fingerprint: str,
-        status: str,
-        message: str,
-        summary: str,
-        pr_url: Optional[str] = None,
-        requester_discord_id: Optional[str] = None,
-    ) -> None:
-        """Swap the working reaction to an outcome emoji and DM the requester."""
-        message_id = self.tracker.get_discord_message_id(fingerprint)
-        if message_id is None:
-            logger.warning(
-                "No Discord message found for fingerprint %s on fix completion", fingerprint[:8]
-            )
-        outcome = {
-            "success": self._reaction_fix_success,
-            "failure": self._reaction_fix_failure,
-            "declined": self._reaction_fix_declined,
-            # A cancelled job never ran, so it gets no outcome emoji; the working
-            # reaction is just removed.
-            "cancelled": "",
-        }.get(status, self._reaction_fix_failure)
-
-        discord_message_url: Optional[str] = None
-        if message_id is not None:
-            channel = await self._get_channel()
-            if channel is not None:
-                discord_message_url = (
-                    f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{message_id}"
-                )
-                try:
-                    chan_message = await channel.fetch_message(int(message_id))
-                    if self.user is not None and self._reaction_fix_working:
-                        try:
-                            await chan_message.remove_reaction(self._reaction_fix_working, self.user)
-                        except (discord.NotFound, discord.HTTPException):
-                            pass  # reaction may already be gone
-                    if outcome:
-                        await chan_message.add_reaction(outcome)
-                except discord.DiscordException:
-                    logger.exception(
-                        "Failed to update reactions for fix completion on group %s",
-                        fingerprint[:8],
-                    )
-
-        if status == "cancelled":
-            logger.info("Fix cancelled for group %s: %s", fingerprint[:8], message)
-        elif pr_url:
-            logger.info("Fix completed for group %s: %s - %s", fingerprint[:8], status, pr_url)
-        else:
-            logger.info("Fix completed for group %s: %s", fingerprint[:8], status)
-
-        if requester_discord_id is not None:
-            await self._dm_fix_result(
-                requester_discord_id, fingerprint, status, message, summary, pr_url,
-                discord_message_url,
-            )
-
-    async def _dm_fix_result(
-        self,
-        discord_user_id: str,
-        fingerprint: str,
-        status: str,
-        message: str,
-        summary: str,
-        pr_url: Optional[str],
-        discord_message_url: Optional[str] = None,
-    ) -> None:
-        """DM the user who requested a fix with the outcome."""
-        fp8 = fingerprint[:8]
-        if status == "cancelled":
-            status_line = (f"Your fix request for exception `{fp8}` was **cancelled** "
-                           "before Chisel picked it up")
-        else:
-            status_line = f"Fix attempt **{status}** for exception `{fp8}`"
-        lines = [status_line]
-        if discord_message_url:
-            lines.append(f"**Exception:** {discord_message_url}")
-        if message:
-            lines.append(f"**Result:** {message}")
-        if pr_url:
-            lines.append(f"**PR:** {pr_url}")
-        if summary:
-            lines.append(f"**Summary:** {summary}")
-        try:
-            user = await self.fetch_user(int(discord_user_id))
-            for chunk in _chunk_lines(lines):
-                await user.send(chunk)
-            logger.info("DMed fix result for group %s to user %s", fp8, discord_user_id)
-        except discord.NotFound:
-            logger.warning("Could not find user %s to DM fix result", discord_user_id)
-        except discord.Forbidden:
-            logger.warning("Could not DM user %s for fix result (DMs disabled)", discord_user_id)
-        except discord.DiscordException:
-            logger.exception("Failed to DM fix result to user %s", discord_user_id)
 
     async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent) -> None:
         """Unmute a group when :no_entry: or :white_check_mark: is removed."""
@@ -1031,21 +801,6 @@ class ExceptionBot(commands.Bot):
                 )
                 return
             await _send_chunks(interaction, _fmt_details_lines(details))
-
-        @self.tree.command(
-            name=f"{p}fix-history", description="Fix attempt history for an exception group"
-        )
-        @app_commands.describe(short_id="8-character short ID shown in group listings")
-        async def cmd_fix_history(interaction: discord.Interaction, short_id: str) -> None:
-            await interaction.response.defer(ephemeral=True)
-            fingerprint = self._resolve_short_id(short_id)
-            if fingerprint is None:
-                await interaction.followup.send(
-                    f"No group with short ID `{short_id}`.", ephemeral=True
-                )
-                return
-            attempts = self.tracker.get_fix_attempts_for_group(fingerprint)
-            await _send_chunks(interaction, _fmt_fix_history_lines(short_id, attempts))
 
         @self.tree.command(name=f"{p}mute", description="Mute an exception group")
         @app_commands.describe(short_id="8-character short ID of the group to mute")

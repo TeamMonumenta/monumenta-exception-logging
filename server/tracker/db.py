@@ -1,17 +1,30 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Byron Marohn
+"""SQLite schema and migrations.
+
+The schema version lives in PRAGMA user_version. Each entry in _MIGRATIONS moves
+the database from version i to i+1 inside one transaction, so a crash part way
+leaves the previous version intact.
+
+Version 1 (_SCHEMA_V1) is the schema the production databases had when versioning
+started, so it never changes: tests/test_db.py fails if it does. A schema change is
+a new function at the end of _MIGRATIONS, written statement by statement with
+conn.execute, since executescript() would commit the transaction part way.
+Migrations run with foreign keys off, so rebuilding a table SQLite can't ALTER
+(create the new table, copy the rows, drop the old one, rename, recreate its
+indexes) doesn't cascade-delete the rows pointing at it; foreign keys are checked
+before each migration commits.
+"""
 import sqlite3
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .config import TrackerConfig
 
 
-# Kept outside _create_tables because _migrate_fix_attempts_status rebuilds the table
-# from the same definition. {name} is the table name, so the rebuild can create the
-# new table beside the old one before swapping them.
-_FIX_ATTEMPTS_DDL = """
-    CREATE TABLE IF NOT EXISTS {name} (
+# Frozen: see the module docstring.
+_SCHEMA_V1 = """
+    CREATE TABLE IF NOT EXISTS fix_attempts (
         id                       INTEGER PRIMARY KEY AUTOINCREMENT,
         job_id                   TEXT NOT NULL UNIQUE,
         fingerprint              TEXT NOT NULL,
@@ -28,34 +41,12 @@ _FIX_ATTEMPTS_DDL = """
         started_at               INTEGER,
         completed_at             INTEGER
     );
-"""
 
-_FIX_ATTEMPTS_INDEXES = """
     CREATE INDEX IF NOT EXISTS idx_fix_attempts_fingerprint
         ON fix_attempts(fingerprint);
     CREATE INDEX IF NOT EXISTS idx_fix_attempts_status
         ON fix_attempts(status, queued_at);
-"""
 
-_FIX_ATTEMPTS_COLUMNS = (
-    "id, job_id, fingerprint, status, rendered_message, requested_by_discord_id, "
-    "message, summary, detail, pr_url, queued_at, started_at, completed_at"
-)
-
-
-def init_db(config: TrackerConfig) -> sqlite3.Connection:
-    conn = sqlite3.connect(config.db_path, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    _create_tables(conn)
-    _migrate(conn)
-    return conn
-
-
-def _create_tables(conn: sqlite3.Connection) -> None:
-    conn.executescript(_FIX_ATTEMPTS_DDL.format(name='fix_attempts') + _FIX_ATTEMPTS_INDEXES + """
         CREATE TABLE IF NOT EXISTS error_groups (
             id                 INTEGER PRIMARY KEY AUTOINCREMENT,
             fingerprint        TEXT NOT NULL UNIQUE,
@@ -162,92 +153,114 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             ON api_tokens(discord_id);
         CREATE INDEX IF NOT EXISTS idx_api_tokens_expires_at
             ON api_tokens(expires_at);
-    """)
-    conn.commit()
+"""
 
 
-# Columns added after the initial schema. Each is also declared in _create_tables,
-# so this list only matters for a database created before the column existed.
-# Every entry must carry a DEFAULT, since existing rows are not rewritten here.
-_ADDED_COLUMNS = (
-    ("error_groups", "has_activity INTEGER NOT NULL DEFAULT 0"),
-    ("error_groups", "level TEXT NOT NULL DEFAULT ''"),
-    ("error_groups", "thread TEXT NOT NULL DEFAULT ''"),
-    ("error_groups", "log_message_template TEXT NOT NULL DEFAULT ''"),
-    ("error_groups", "cause_chain TEXT NOT NULL DEFAULT '[]'"),
-    ("error_groups", "signature TEXT NOT NULL DEFAULT ''"),
-    ("occurrences", "log_message TEXT NOT NULL DEFAULT ''"),
-    ("occurrences", "raw_event BLOB"),
-)
+def _split_sql(script: str) -> list[str]:
+    """Split a schema script into statements. The schema has no semicolons or `--` in strings."""
+    lines = [line.split("--", 1)[0] for line in script.splitlines()]
+    return [st.strip() for st in "\n".join(lines).split(";") if st.strip()]
+
+
+def _table_columns(conn: sqlite3.Connection) -> dict[str, set[str]]:
+    tables = [row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+    # Table names come from sqlite_master, never from input.
+    return {t: {row[1] for row in conn.execute(f"PRAGMA table_info({t})")} for t in tables}
+
+
+def _create_v1(conn: sqlite3.Connection) -> None:
+    """Create the version 1 schema, or adopt a database from before versioning.
+
+    A database from before versioning has tables but user_version 0. Its schema was
+    brought up to date at every startup, so it should already match version 1; if a
+    column is missing, it predates the last of those updates, and this refuses rather
+    than guess.
+    """
+    existing = _table_columns(conn)
+    if existing:
+        reference = sqlite3.connect(":memory:")
+        try:
+            for stmt in _split_sql(_SCHEMA_V1):
+                reference.execute(stmt)
+            expected = _table_columns(reference)
+        finally:
+            reference.close()
+        missing = sorted(f"{table}.{column}"
+                         for table, columns in expected.items() if table in existing
+                         for column in columns - existing[table])
+        if missing:
+            raise RuntimeError(
+                f"Unversioned database is older than schema version 1 (missing {missing})")
+    for stmt in _split_sql(_SCHEMA_V1):
+        conn.execute(stmt)
+
+
+def _drop_fix_attempts(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP TABLE fix_attempts")
+
+
+# Each entry moves the database from version i to i+1; the first creates it. Never
+# edit or remove one: databases at every version may exist.
+_MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
+    _create_v1,
+    _drop_fix_attempts,
+]
+
+SCHEMA_VERSION = len(_MIGRATIONS)
+
+
+def init_db(config: TrackerConfig) -> sqlite3.Connection:
+    conn = sqlite3.connect(config.db_path, check_same_thread=False)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        # The default, but a table rebuild in a migration would otherwise
+        # cascade-delete every row pointing at the table.
+        conn.execute("PRAGMA foreign_keys=OFF")
+        _migrate(conn)
+    except BaseException:
+        conn.close()
+        raise
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Apply incremental schema changes to existing databases.
+    """Bring the database up to SCHEMA_VERSION. Runs with foreign keys off (the pragma
+    can't change inside a transaction); init_db turns them on afterwards."""
+    def check(version: int) -> int:
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Database schema version {version} is newer than this code ({SCHEMA_VERSION})")
+        return version
 
-    ALTER TABLE cannot take bound parameters, so the names are interpolated; they
-    come from _ADDED_COLUMNS, never from request input.
-    """
-    tables = {table for table, _ in _ADDED_COLUMNS}
-    existing = {
-        table: {row['name'] for row in conn.execute(f"PRAGMA table_info({table})")}
-        for table in tables
-    }
-    for table, column_def in _ADDED_COLUMNS:
-        if column_def.split()[0] in existing[table]:
-            continue
+    version = check(int(conn.execute("PRAGMA user_version").fetchone()[0]))
+    while version < SCHEMA_VERSION:
+        conn.execute("BEGIN IMMEDIATE")
         try:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column_def}")
+            # Read again under the write lock: another process may have migrated meanwhile.
+            version = check(int(conn.execute("PRAGMA user_version").fetchone()[0]))
+            if version == SCHEMA_VERSION:
+                conn.commit()
+                break
+            _MIGRATIONS[version](conn)
+            if not conn.in_transaction:
+                raise RuntimeError(f"Migration to version {version + 1} committed part way; "
+                                   "the database may be half migrated")
+            broken = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if broken:
+                raise RuntimeError(f"Migration to version {version + 1} broke foreign keys: "
+                                   f"{[tuple(r) for r in broken[:5]]}")
+            version += 1
+            conn.execute(f"PRAGMA user_version = {version}")
             conn.commit()
-        except sqlite3.OperationalError as e:
-            # Another process opening the same database can add the column between
-            # the PRAGMA above and this ALTER. Only that race is benign - anything
-            # else (a locked database, say) must surface.
-            if 'duplicate column name' not in str(e):
-                raise
-    _migrate_fix_attempts_status(conn)
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
-
-def _migrate_fix_attempts_status(conn: sqlite3.Connection) -> None:
-    """Rebuild fix_attempts on a database whose CHECK predates the 'cancelled' status.
-
-    SQLite can't alter a CHECK constraint in place, so this copies the rows into a
-    fresh table and swaps it in. BEGIN IMMEDIATE takes the write lock before the
-    re-check, so a second process opening the same database can't rebuild it twice.
-    """
-    def needs_rebuild() -> bool:
-        row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'fix_attempts'"
-        ).fetchone()
-        return row is not None and "'cancelled'" not in row['sql']
-
-    if not needs_rebuild():
-        return
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        if needs_rebuild():
-            conn.execute(_FIX_ATTEMPTS_DDL.format(name='fix_attempts_new'))
-            conn.execute(
-                f"INSERT INTO fix_attempts_new ({_FIX_ATTEMPTS_COLUMNS}) "
-                f"SELECT {_FIX_ATTEMPTS_COLUMNS} FROM fix_attempts"
-            )
-            # Carry the AUTOINCREMENT high-water mark over, or ids of deleted rows
-            # past the current max would be handed out again. The copy above already
-            # gave the new table a sequence row (the max copied id), so replace it.
-            conn.execute("DELETE FROM sqlite_sequence WHERE name = 'fix_attempts_new'")
-            conn.execute(
-                "INSERT INTO sqlite_sequence (name, seq) "
-                "SELECT 'fix_attempts_new', seq FROM sqlite_sequence "
-                "WHERE name = 'fix_attempts'"
-            )
-            conn.execute("DROP TABLE fix_attempts")
-            conn.execute("ALTER TABLE fix_attempts_new RENAME TO fix_attempts")
-            for statement in _FIX_ATTEMPTS_INDEXES.split(';'):
-                if statement.strip():
-                    conn.execute(statement)
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
 
 def set_discord_message_id(
     conn: sqlite3.Connection, fingerprint: str, message_id: Optional[str]
@@ -435,10 +448,6 @@ def migrate_fingerprints(
                     "signature = ?, has_activity = 1 WHERE id = ?",
                     (new_fp, new_normalized, new_signature, row['id'])
                 )
-                conn.execute(
-                    "UPDATE fix_attempts SET fingerprint = ? WHERE fingerprint = ?",
-                    (new_fp, row['fingerprint']),
-                )
                 updated += 1
             else:
                 conn.execute(
@@ -480,10 +489,6 @@ def migrate_fingerprints(
                             (row['discord_message_id'],)
                         )
                         orphaned_discord_ids.append(row['discord_message_id'])
-                conn.execute(
-                    "UPDATE fix_attempts SET fingerprint = ? WHERE fingerprint = ?",
-                    (new_fp, row['fingerprint']),
-                )
                 conn.execute("DELETE FROM error_groups WHERE id = ?", (row['id'],))
                 merged += 1
 
@@ -508,198 +513,6 @@ def pop_pending_discord_deletes(conn: sqlite3.Connection) -> list[str]:
         rows = conn.execute("SELECT message_id FROM pending_discord_deletes").fetchall()
         conn.execute("DELETE FROM pending_discord_deletes")
     return [row['message_id'] for row in rows]
-
-
-def insert_fix_attempt(
-    conn: sqlite3.Connection,
-    job_id: str,
-    fingerprint: str,
-    rendered_message: str,
-    queued_at: int,
-    requested_by_discord_id: Optional[str] = None,
-) -> None:
-    with conn:
-        conn.execute(
-            "INSERT INTO fix_attempts "
-            "(job_id, fingerprint, rendered_message, queued_at, requested_by_discord_id) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (job_id, fingerprint, rendered_message, queued_at, requested_by_discord_id),
-        )
-
-
-_FIX_ATTEMPT_STATUS_COLUMNS = (
-    "job_id, fingerprint, status, message, summary, pr_url, "
-    "queued_at, started_at, completed_at"
-)
-
-
-def get_fix_attempt(conn: sqlite3.Connection, job_id: str) -> Optional[sqlite3.Row]:
-    """Return the full row for a single fix attempt, or None if job_id is unknown."""
-    return conn.execute(
-        f"SELECT {_FIX_ATTEMPT_STATUS_COLUMNS} FROM fix_attempts WHERE job_id = ?",
-        (job_id,),
-    ).fetchone()
-
-
-def get_fix_attempts_for_group(
-    conn: sqlite3.Connection, fingerprint: str, limit: int = 20
-) -> list[sqlite3.Row]:
-    """Return fix attempt rows for a group, newest first."""
-    return conn.execute(
-        f"SELECT {_FIX_ATTEMPT_STATUS_COLUMNS} FROM fix_attempts "
-        "WHERE fingerprint = ? ORDER BY queued_at DESC, id DESC LIMIT ?",
-        (fingerprint, limit),
-    ).fetchall()
-
-
-def list_fix_attempts(
-    conn: sqlite3.Connection, statuses: Optional[list[str]], limit: int
-) -> list[sqlite3.Row]:
-    """Return fix attempt rows across every group, newest first.
-
-    `statuses` None means no filter. The values are bound, not interpolated; only
-    the placeholder count is built into the SQL.
-    """
-    if statuses is None:
-        return conn.execute(
-            f"SELECT {_FIX_ATTEMPT_STATUS_COLUMNS} FROM fix_attempts "
-            "ORDER BY queued_at DESC, id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    placeholders = ','.join('?' * len(statuses))
-    return conn.execute(
-        f"SELECT {_FIX_ATTEMPT_STATUS_COLUMNS} FROM fix_attempts "
-        f"WHERE status IN ({placeholders}) ORDER BY queued_at DESC, id DESC LIMIT ?",
-        (*statuses, limit),
-    ).fetchall()
-
-
-def cancel_fix_attempt(
-    conn: sqlite3.Connection, job_id: str, message: str, completed_at: int
-) -> Optional[tuple[bool, str, Optional[str]]]:
-    """Cancel a pending fix attempt.
-
-    Returns (cancelled, status, requested_by_discord_id), or None if job_id is unknown.
-    `cancelled` is whether this call did it; `status` is the attempt's status
-    afterwards. The UPDATE's own status check decides, not an earlier read, so a
-    claim that lands first leaves the job running and is reported as such.
-    """
-    with conn:
-        cur = conn.execute(
-            "UPDATE fix_attempts SET status = 'cancelled', message = ?, completed_at = ? "
-            "WHERE job_id = ? AND status = 'pending'",
-            (message, completed_at, job_id),
-        )
-        row = conn.execute(
-            "SELECT requested_by_discord_id, status FROM fix_attempts WHERE job_id = ?",
-            (job_id,),
-        ).fetchone()
-    if row is None:
-        return None
-    requester = (str(row['requested_by_discord_id'])
-                 if row['requested_by_discord_id'] is not None else None)
-    # rowcount, not row['status']: an attempt cancelled earlier also reads 'cancelled'.
-    return cur.rowcount == 1, str(row['status']), requester
-
-
-def has_active_fix_attempt(conn: sqlite3.Connection, fingerprint: str) -> bool:
-    """Return True if any pending or running fix attempt exists for this fingerprint."""
-    row = conn.execute(
-        "SELECT 1 FROM fix_attempts WHERE fingerprint = ? "
-        "AND status IN ('pending', 'running') LIMIT 1",
-        (fingerprint,),
-    ).fetchone()
-    return row is not None
-
-
-def claim_fix_attempt(conn: sqlite3.Connection) -> Optional[sqlite3.Row]:
-    """Atomically claim the oldest pending fix attempt.
-
-    Marks it as 'running' and returns its row, or None if the queue is empty.
-    """
-    now = int(time.time())
-    with conn:
-        row = conn.execute(
-            "SELECT id, job_id, fingerprint, rendered_message FROM fix_attempts "
-            "WHERE status = 'pending' ORDER BY queued_at ASC LIMIT 1"
-        ).fetchone()
-        if row is None:
-            return None
-        conn.execute(
-            "UPDATE fix_attempts SET status = 'running', started_at = ? WHERE id = ?",
-            (now, row["id"]),
-        )
-    return row
-
-
-def complete_fix_attempt(
-    conn: sqlite3.Connection,
-    job_id: str,
-    status: str,
-    message: str,
-    summary: str,
-    detail: str,
-    pr_url: Optional[str],
-    completed_at: int,
-) -> Optional[tuple[str, Optional[str]]]:
-    """Record the result of a fix attempt.
-
-    Returns (fingerprint, requested_by_discord_id), or None if the job_id is unknown
-    or was cancelled. A cancelled job was never handed to Chisel, so a callback for one
-    is stale or replayed and must not turn it back into a result. A timed-out
-    'failure' stays overwritable, since a late real result is better than the timeout.
-    """
-    with conn:
-        row = conn.execute(
-            "SELECT fingerprint, requested_by_discord_id FROM fix_attempts WHERE job_id = ?",
-            (job_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        cur = conn.execute(
-            "UPDATE fix_attempts SET status = ?, message = ?, summary = ?, detail = ?, "
-            "pr_url = ?, completed_at = ? WHERE job_id = ? AND status != 'cancelled'",
-            (status, message, summary, detail, pr_url, completed_at, job_id),
-        )
-        if cur.rowcount == 0:
-            return None
-    return str(row["fingerprint"]), (str(row["requested_by_discord_id"])
-                                     if row["requested_by_discord_id"] is not None else None)
-
-
-def timeout_stale_fix_attempts(
-    conn: sqlite3.Connection, timeout_seconds: int = 3600
-) -> list[tuple[str, str, Optional[str]]]:
-    """Mark pending/running fix attempts older than timeout_seconds as failed.
-
-    Returns a list of (job_id, fingerprint, requested_by_discord_id) for each
-    attempt that was timed out, so callers can update Discord reactions and DM requesters.
-    """
-    cutoff = int(time.time()) - timeout_seconds
-    now = int(time.time())
-    with conn:
-        rows = conn.execute(
-            "SELECT job_id, fingerprint, requested_by_discord_id FROM fix_attempts "
-            "WHERE status IN ('pending', 'running') AND queued_at < ?",
-            (cutoff,),
-        ).fetchall()
-        if not rows:
-            return []
-        conn.execute(
-            "UPDATE fix_attempts SET status = 'failure', "
-            "message = 'Timed out: no response received', "
-            "completed_at = ? "
-            "WHERE status IN ('pending', 'running') AND queued_at < ?",
-            (now, cutoff),
-        )
-    return [
-        (
-            str(r['job_id']),
-            str(r['fingerprint']),
-            str(r['requested_by_discord_id']) if r['requested_by_discord_id'] is not None else None,
-        )
-        for r in rows
-    ]
 
 
 def run_expiry(conn: sqlite3.Connection, expiry_days: int = 14) -> dict[str, Any]:

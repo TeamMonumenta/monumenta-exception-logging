@@ -43,63 +43,6 @@ def _get_has_activity(api: Tracker, fingerprint: str) -> int:
 
 
 # ===========================================================================
-# get_fix_attempt / get_fix_attempts_for_group
-# ===========================================================================
-
-def test_get_fix_attempt_unknown_job_id(fresh_api):
-    assert fresh_api.get_fix_attempt("no-such-job") is None
-
-
-def test_get_fix_attempt_reflects_pending_state(fresh_api):
-    fp, _ = fresh_api.ingest_event(parse_event(EXAMPLE_EVENT))
-    job_id = fresh_api.queue_fix_attempt(fp, "prompt text", "123456789012345678")
-    status = fresh_api.get_fix_attempt(job_id)
-    assert status.job_id == job_id
-    assert status.fingerprint == fp
-    assert status.status == "pending"
-    assert status.message is None
-    assert status.pr_url is None
-    assert status.started_at is None
-    assert status.completed_at is None
-    assert status.queued_at is not None
-
-
-def test_get_fix_attempt_reflects_completed_state(fresh_api):
-    fp, _ = fresh_api.ingest_event(parse_event(EXAMPLE_EVENT))
-    job_id = fresh_api.queue_fix_attempt(fp, "prompt text", "123456789012345678")
-    fresh_api.complete_fix_attempt(
-        job_id, status="success", message="fixed", summary="did stuff",
-        detail="detailed log", pr_url="https://github.com/example/repo/pull/1",
-    )
-    status = fresh_api.get_fix_attempt(job_id)
-    assert status.status == "success"
-    assert status.message == "fixed"
-    assert status.pr_url == "https://github.com/example/repo/pull/1"
-    assert status.completed_at is not None
-
-
-def test_get_fix_attempts_for_group_newest_first(fresh_api):
-    fp, _ = fresh_api.ingest_event(parse_event(EXAMPLE_EVENT))
-    job1 = fresh_api.queue_fix_attempt(fp, "first", "1")
-    fresh_api.complete_fix_attempt(job1, "failure", "no", "", "", None)
-    job2 = fresh_api.queue_fix_attempt(fp, "second", "1")
-    attempts = fresh_api.get_fix_attempts_for_group(fp)
-    assert [a.job_id for a in attempts] == [job2, job1]
-
-
-def test_get_fix_attempts_for_group_empty_for_unknown_fingerprint(fresh_api):
-    assert fresh_api.get_fix_attempts_for_group("0" * 64) == []
-
-
-def test_get_fix_attempts_for_group_respects_limit(fresh_api):
-    fp, _ = fresh_api.ingest_event(parse_event(EXAMPLE_EVENT))
-    for _ in range(5):
-        fresh_api.queue_fix_attempt(fp, "msg", "1")
-    attempts = fresh_api.get_fix_attempts_for_group(fp, limit=2)
-    assert len(attempts) == 2
-
-
-# ===========================================================================
 # unmute_group attribution clearing + has_activity on mutations
 # ===========================================================================
 
@@ -389,14 +332,6 @@ def test_list_groups_status_all_means_no_filter(fresh_api):
     fresh_api.mute_group(fp1)
     assert len(fresh_api.list_groups(status='all')) == len(fresh_api.list_groups())
     assert fresh_api.count_groups(status='all') == fresh_api.count_groups()
-
-
-def test_get_fix_attempts_for_group_limit_is_clamped(fresh_api):
-    """An API-supplied limit must not be able to ask for an unbounded result set."""
-    fp, _ = fresh_api.ingest_event(parse_event(EXAMPLE_EVENT))
-    fresh_api.queue_fix_attempt(fp, "msg", "123456789012345678")
-    assert len(fresh_api.get_fix_attempts_for_group(fp, limit=10_000)) == 1
-    assert fresh_api.get_fix_attempts_for_group(fp, limit=0) == []
 
 
 # ===========================================================================

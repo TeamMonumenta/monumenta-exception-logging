@@ -116,8 +116,7 @@ mutation API consumed by the embedded Discord bot and the network API below.
 | `tracker/fingerprint.py` | Message normalization + SHA-256 fingerprinting |
 | `tracker/ingest.py` | Pydantic validation + ingest pipeline |
 | `tracker/api.py` | `Tracker` class: all query and mutation methods |
-| `tracker/chisel.py` | Fix-request logic shared by the `:wrench:` reaction handler and `POST /api/groups/<id>/fix` |
-| `server.py` | Quart HTTP app (`POST /ingest`, `/chisel/*`, `/api/*`) + async entry point |
+| `server.py` | Quart HTTP app (`POST /ingest`, `/api/*`) + async entry point |
 | `bot.py` | Discord bot (slash commands, channel message management) |
 | `cli/exctl.py` | Standalone CLI for the network API (see "Network API" below) |
 
@@ -134,15 +133,7 @@ The server is configured via environment variables:
 | `DISCORD_CHANNEL` | Discord channel ID (integer) |
 | `DISCORD_REFRESH_PERIOD_SECONDS` | Refresh loop interval in seconds (default: `300`) |
 | `SLASH_COMMAND_PREFIX` | Prefix prepended to all slash command names (default: empty). Use to run multiple bots in one Discord - e.g. `ex_play_` makes `/new` become `/ex_play_new`. |
-| `CHISEL_PUBLIC_URL` | Base URL of this server's public endpoint (e.g. `https://exceptions.example.com`). When set, enables the Chisel integration: the `/chisel/poll` and `/chisel/callback/*` endpoints become active and the fix-request reaction handler is enabled. |
-| `CHISEL_FIX_PROMPT_PATH` | Path to the `fix_exception_prompt.md` template rendered when a fix is requested (default: `fix_exception_prompt.md`). |
-| `CHISEL_ALLOWED_USERS` | Comma-separated list of Discord user IDs permitted to trigger Chisel fix requests. If empty (default), all users may trigger fixes. Users not on the list have their fix-request reaction silently removed with no further action. |
 | `DISCORD_PURGE_USERS` | Comma-separated list of Discord user IDs permitted to run `/purge`. If empty (default), no one can run the command. |
-| `REACTION_FIX_REQUEST` | Emoji that triggers a Chisel fix request (default: `:wrench:`). |
-| `REACTION_FIX_WORKING` | Emoji shown while a fix is in progress (default: `:arrows_counterclockwise:`). Set to empty string to suppress. |
-| `REACTION_FIX_SUCCESS` | Emoji shown when Chisel opens a PR (default: `:green_circle:`). Set to empty string to suppress. |
-| `REACTION_FIX_FAILURE` | Emoji shown when Chisel fails (default: `:red_circle:`). Set to empty string to suppress. |
-| `REACTION_FIX_DECLINED` | Emoji shown when Chisel declines the task (default: `:yellow_circle:`). Set to empty string to suppress. |
 | `API_TOKEN_DEFAULT_TTL_HOURS` | Default lifetime of a network API bearer token minted by `/api-token create` when no `lifetime_hours` argument is given (default: `24`). |
 | `API_TOKEN_MAX_TTL_HOURS` | Upper bound on `/api-token create`'s `lifetime_hours` argument; requests above it are clamped, not rejected (default: `168`, i.e. 1 week). |
 
@@ -219,7 +210,6 @@ Command names are prefixed by `SLASH_COMMAND_PREFIX` (default: empty, so names a
 | `/muted` | - | 20 | List muted groups |
 | `/resolved` | - | 20 | List resolved groups |
 | `/details` | `short_id` | n/a (single group) | Full details with stack trace and cause chain (frames shared with the enclosing trace folded into `... N more`, at most 30 more per cause), affected servers, latest raw message and log line, and mute/resolve attribution |
-| `/fix-history` | `short_id` | 20 | Chisel fix attempt history for a group |
 | `/mute` | `short_id` | n/a | Mute a group |
 | `/unmute` | `short_id` | n/a | Unmute a group |
 | `/resolve` | `short_id` | n/a | Mark a group resolved |
@@ -267,83 +257,16 @@ triage actions:
 | Add `:white_check_mark:` | Resolve the group (equivalent to `/resolve`) |
 | Remove `:no_entry:` or `:white_check_mark:` | Unmute the group (equivalent to `/unmute`) |
 | Add `:question:` | Receive a DM with full group details (equivalent to `/details`) |
-| Add `:wrench:` | Submit a Chisel fix request (requires `CHISEL_PUBLIC_URL` to be set) |
 
 Removing either mute or resolve reaction always unmutes, regardless of whether other reactions of
-that type remain - making it easy to unmute an issue someone else muted. For `:question:` and
-`:wrench:`, the bot removes the triggering reaction afterwards; this requires the **Manage
-Messages** permission and is skipped with a warning logged if not granted.
-
-### Chisel integration (automated fix requests)
-
-When `CHISEL_PUBLIC_URL` is set, the server exposes two additional endpoints consumed by the
-[Chisel](https://github.com/Combustible/discord-autopatch-chisel) service. When configured
-and triggered on a specific exception via the discord channel, this integration will attempt
-to automatically fix that exception and open a pull request.
-
-| Endpoint | Description |
-|---|---|
-| `POST /chisel/poll` | Chisel polls this to claim the next pending fix job. Returns 200 with `{message, requester_id, callback_url}` or 204 if the queue is empty. Despite its name, `requester_id` is the exception group's 8-character short ID, not a Discord user ID. Authentication is handled at the Kubernetes ingress layer, not by the Quart app itself - see "Security" below. |
-| `POST /chisel/callback/<job_id>` | Chisel POSTs the job result here on completion. Updates the fix attempt record, swaps the Discord reaction to the outcome emoji, and DMs the user who requested the fix. |
-
-**Callback request body** (POSTed by Chisel to `/chisel/callback/<job_id>`):
-
-```json
-{
-  "status": "success" | "failure" | "declined",
-  "message": "Short human-readable status (<= 200 chars)",
-  "summary": "Full agent narrative: what was examined, what changed or why not",
-  "detail": "Step-by-step execution log: every file examined, search run, decision made",
-  "pr_url": "https://github.com/..."
-}
-```
-
-Any other `status` is rejected with `400`, an unknown `job_id` with `404`, and a job that was
-cancelled before Chisel claimed it with `409`. `pr_url` is only
-meaningful when `status` is `"success"`. `detail` is stored in the `fix_attempts` table but is
-neither DMed to the requester nor served by the API.
-
-The fix request workflow:
-
-1. A developer adds `:wrench:` to an exception group's Discord message
-2. The bot renders `fix_exception_prompt.md` with exception data, queues a fix attempt in the
-   `fix_attempts` table (recording the requester's Discord user ID), removes `:wrench:`, and
-   adds the working reaction. The wrench reaction is always removed regardless of outcome
-   so it cannot linger on messages across bot restarts.
-3. Chisel polls, claims the job, and attempts to create a pull request fixing the exception
-4. On completion, Chisel POSTs the result; the bot swaps the working reaction for the
-   outcome one (success / failure / declined) and DMs the requester with the
-   status, message, summary, and PR URL if applicable
-
-If a fix attempt is already pending or running for a group, a second `:wrench:` reaction is
-silently ignored (the wrench is still removed). An attempt that gets no callback within an hour
-is failed automatically, which is what stops a dead job blocking a group forever. Fix attempt
-history is stored in the `fix_attempts` table and available via the `/fix-history` slash command
-or `GET /api/groups/<id>/fix-attempts` (see [NETWORK_API.md](NETWORK_API.md)). The queue across
-every group is `GET /api/fix-attempts?status=pending,running` (`exctl fix-list`), and a job
-Chisel hasn't claimed yet can be withdrawn with `POST /api/fix-attempts/<job_id>/cancel`
-(`exctl fix-cancel`). Both are API-only, with no Discord command.
-
-The `fix_exception_prompt.md` template supports these variables. Anything else in `{braces}` is
-left as written, so a brace in an exception message is harmless.
-
-| Variable | Value |
-|---|---|
-| `{short_id}` | 8-character fingerprint prefix |
-| `{exception_class}` | Fully qualified exception class |
-| `{message}` | Normalized exception message (variable content replaced with tokens) |
-| `{raw_message}` | Raw exception message from the most recent occurrence (un-normalized; falls back to `{message}` if no occurrences are retained) |
-| `{stacktrace}` | Full stack trace of the most recent occurrence |
-| `{cause_chain}` | Chained causes, outermost first, each with its own frames; `(none)` if the exception had no cause. Without this, a wrapped exception hands Chisel only the wrapper's frames - scheduler or tick-loop machinery - and asks it to fix a bug that appears nowhere in what it was given. |
-| `{count}` | Total occurrence count |
-| `{servers}` | Comma-separated list of servers affected |
-| `{first_seen}` | ISO timestamp of first occurrence |
-| `{last_seen}` | ISO timestamp of most recent occurrence |
+that type remain - making it easy to unmute an issue someone else muted. For `:question:`, the
+bot removes the reaction afterwards; this requires the **Manage Messages** permission and is
+skipped with a warning logged if not granted.
 
 ### Network API (`/api/`)
 
-`server/server.py` also exposes `/api/*` routes on the same Quart app and port as `/ingest`
-and `/chisel/*`, for querying and mutating exception groups without going through Discord.
+`server/server.py` also exposes `/api/*` routes on the same Quart app and port as `/ingest`,
+for querying and mutating exception groups without going through Discord.
 Reads are unauthenticated, same as `/ingest`; mutations require a bearer token minted via
 `/api-token create` in Discord. There is no `/api/purge`. Full endpoint reference, query
 parameters, and JSON conventions: [NETWORK_API.md](NETWORK_API.md). A zero-dependency Python
@@ -358,8 +281,8 @@ writes complete fast enough not to block the event loop meaningfully.
 ### Security
 
 No authentication. Plain HTTP only. You must ensure that the server is properly
-firewalled. `/ingest`, `/chisel/*`, and `/api/*` all share the same Quart app and port,
-so this applies to all three alike.
+firewalled. `/ingest` and `/api/*` share the same Quart app and port, so this applies to
+both alike.
 
 `/api/*` reads are unauthenticated, same as `/ingest`. `/api/*` mutations additionally
 require a bearer token (see [NETWORK_API.md](NETWORK_API.md)'s "Attribution" section);
@@ -370,10 +293,6 @@ Because `/ingest` accepts anything that can reach the port, the server bounds wh
 event can cost it rather than trusting the sender: cause chains, stored raw payloads, and
 event timestamps are all capped or clamped server-side (see [PROTOCOL.md](PROTOCOL.md)'s
 "Server-side limits").
-
-The external Chisel endpoints (`/chisel/poll`, `/chisel/callback/*`) are additionally
-reachable from outside the cluster via `CHISEL_PUBLIC_URL`; that path is protected by
-basic auth at the ingress, not by the Quart app.
 
 ## Development
 

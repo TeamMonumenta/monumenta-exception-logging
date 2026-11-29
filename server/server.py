@@ -11,10 +11,8 @@ from quart import Quart, jsonify, request
 from werkzeug.exceptions import HTTPException, InternalServerError
 
 from tracker.api import (
-    CancelFixOutcome, CauseSummary, FixAttemptStatus, FrameSummary, GroupDetails,
-    GroupSummary, OccurrenceSummary, Tracker,
+    CauseSummary, FrameSummary, GroupDetails, GroupSummary, OccurrenceSummary, Tracker,
 )
-from tracker.chisel import FixRequestOutcome, request_fix
 from tracker.config import from_env
 from tracker.ingest import IngestEvent, parse_event
 
@@ -130,20 +128,6 @@ def _occurrence_to_json(o: OccurrenceSummary) -> dict[str, Any]:
     }
 
 
-def _fix_attempt_to_json(s: FixAttemptStatus) -> dict[str, Any]:
-    return {
-        'job_id': s.job_id,
-        'fingerprint': s.fingerprint,
-        'status': s.status,
-        'message': s.message,
-        'summary': s.summary,
-        'pr_url': s.pr_url,
-        'queued_at': int(s.queued_at.timestamp()),
-        'started_at': int(s.started_at.timestamp()) if s.started_at is not None else None,
-        'completed_at': int(s.completed_at.timestamp()) if s.completed_at is not None else None,
-    }
-
-
 # ---------------------------------------------------------------------------
 # /api/* request helpers
 # ---------------------------------------------------------------------------
@@ -208,12 +192,8 @@ def create_app(
     tracker: Tracker,
     bot: Optional["ExceptionBot"] = None,
     verbose: bool = True,
-    chisel_public_url: Optional[str] = None,
-    chisel_allowed_users: Optional[list[str]] = None,
-    chisel_fix_prompt_path: str = "fix_exception_prompt.md",
 ) -> Quart:
     app = Quart(__name__)
-    allowed_users = chisel_allowed_users or []
 
     def _dispatch_discord_edit(fingerprint: str) -> None:
         """Fire-and-forget re-edit of the group's live Discord message, if any.
@@ -264,62 +244,10 @@ def create_app(
             _track_task(asyncio.create_task(bot.post_new_exception(fingerprint)))
         return '', 204
 
-    @app.post('/chisel/poll')
-    async def chisel_poll():
-        if not chisel_public_url:
-            return jsonify({'error': 'chisel integration not configured'}), 503
-        job = tracker.claim_fix_attempt()
-        if job is None:
-            return '', 204
-        return jsonify({
-            'message': job.rendered_message,
-            'requester_id': job.fingerprint[:8],
-            'callback_url': f'{chisel_public_url}/chisel/callback/{job.job_id}',
-        })
-
-    @app.post('/chisel/callback/<job_id>')
-    async def chisel_callback(job_id: str):  # pylint: disable=too-many-return-statements
-        if not chisel_public_url:
-            return jsonify({'error': 'chisel integration not configured'}), 503
-        raw = await request.get_json(force=True)
-        if raw is None:
-            return jsonify({'error': 'expected JSON body'}), 400
-        status = raw.get('status')
-        if status not in ('success', 'failure', 'declined'):
-            return jsonify({'error': 'status must be success, failure, or declined'}), 400
-        existing = tracker.get_fix_attempt(job_id)
-        if existing is None:
-            return jsonify({'error': 'unknown job_id'}), 404
-        if existing.status == 'cancelled':
-            # Never handed to Chisel, so this callback is stale or replayed.
-            return jsonify({'error': 'fix attempt was cancelled'}), 409
-        result = tracker.complete_fix_attempt(
-            job_id,
-            status=str(status),
-            message=str(raw.get('message', '')),
-            summary=str(raw.get('summary', '')),
-            detail=str(raw.get('detail', '')),
-            pr_url=raw.get('pr_url') or None,
-        )
-        if result is None:
-            return jsonify({'error': 'unknown job_id'}), 404
-        fingerprint, requester_discord_id = result
-        if bot is not None:
-            _track_task(asyncio.create_task(
-                bot.on_fix_attempt_completed(
-                    fingerprint, str(status),
-                    str(raw.get('message', '')),
-                    str(raw.get('summary', '')),
-                    raw.get('pr_url'),
-                    requester_discord_id,
-                )
-            ))
-        return jsonify({'ok': True})
-
     # -----------------------------------------------------------------------
     # /api/* routes (see NETWORK_API.md)
     #
-    # Reads are unauthenticated, same trust model as /ingest and /chisel/* above
+    # Reads are unauthenticated, same trust model as /ingest above
     # (see README.md's "Security" section). Mutations require a bearer token
     # minted by /api-token create. There is no /api/purge; that stays Discord-only.
     # -----------------------------------------------------------------------
@@ -383,41 +311,6 @@ def create_app(
         # paging metadata later without breaking every existing consumer.
         return jsonify({'occurrences': [_occurrence_to_json(o) for o in occurrences]})
 
-    @app.get('/api/groups/<group_id>/fix-attempts')
-    async def api_get_group_fix_attempts(group_id: str):
-        fingerprint = _resolve_fingerprint(tracker, group_id)
-        if fingerprint is None:
-            return jsonify({'error': 'group not found'}), 404
-        limit = _parse_int(request.args.get('limit'), 20)
-        if limit is _INT_PARSE_ERROR:
-            return jsonify({'error': 'limit must be an integer'}), 400
-        attempts = tracker.get_fix_attempts_for_group(fingerprint, limit=limit)
-        return jsonify({'fix_attempts': [_fix_attempt_to_json(a) for a in attempts]})
-
-    @app.get('/api/fix-attempts')
-    async def api_list_fix_attempts():
-        # `status` is comma-separated (e.g. pending,running) so the queue can be read in
-        # one call. Omitted or 'all' means every status, matching /api/groups.
-        raw_status = request.args.get('status', '')
-        statuses = [st.strip() for st in raw_status.split(',') if st.strip()]
-        if 'all' in statuses:
-            statuses = []
-        limit = _parse_int(request.args.get('limit'), 50)
-        if limit is _INT_PARSE_ERROR:
-            return jsonify({'error': 'limit must be an integer'}), 400
-        try:
-            attempts = tracker.list_fix_attempts(statuses, limit=limit)
-        except ValueError as e:
-            return jsonify({'error': str(e)}), 400
-        return jsonify({'fix_attempts': [_fix_attempt_to_json(a) for a in attempts]})
-
-    @app.get('/api/fix-attempts/<job_id>')
-    async def api_get_fix_attempt(job_id: str):
-        status = tracker.get_fix_attempt(job_id)
-        if status is None:
-            return jsonify({'error': 'unknown job_id'}), 404
-        return jsonify(_fix_attempt_to_json(status))
-
     @app.get('/api/servers')
     async def api_list_servers():
         return jsonify({'servers': tracker.get_distinct_servers()})
@@ -460,87 +353,11 @@ def create_app(
         _dispatch_discord_edit(fingerprint)
         return _mutated_group_response(fingerprint)
 
-    @app.post('/api/groups/<group_id>/fix')
-    async def api_request_fix(group_id: str):  # pylint: disable=too-many-return-statements
-        # Status-code precedence (see NETWORK_API.md): unknown group -> 404;
-        # missing/invalid bearer token -> 401; CHISEL_PUBLIC_URL unset -> 503;
-        # discord_id not in CHISEL_ALLOWED_USERS (only when non-empty) -> 403;
-        # already-active -> 409.
-        fingerprint = _resolve_fingerprint(tracker, group_id)
-        if fingerprint is None:
-            return jsonify({'error': 'group not found'}), 404
-        discord_id = _require_authenticated_discord_id(tracker)
-        if not isinstance(discord_id, str):
-            return discord_id
-        if not chisel_public_url:
-            return jsonify({'error': 'chisel integration not configured'}), 503
-        if allowed_users and discord_id not in allowed_users:
-            return jsonify({'error': 'discord_id not authorized to request fixes'}), 403
-
-        result = request_fix(
-            tracker, fingerprint, discord_id, chisel_public_url, chisel_fix_prompt_path,
-        )
-        if result.outcome == FixRequestOutcome.QUEUED:
-            logger.info(
-                "Fix attempt queued via API: job %s for group %s by %s",
-                result.job_id, fingerprint[:8], discord_id,
-            )
-            # Show the same in-flight marker the :wrench: reaction path adds, so the
-            # channel message reflects that a fix is running no matter which surface
-            # started it.
-            if bot is not None:
-                _track_task(asyncio.create_task(bot.add_fix_working_reaction(fingerprint)))
-            return jsonify({'job_id': result.job_id})
-        if result.outcome == FixRequestOutcome.ALREADY_ACTIVE:
-            return jsonify({'error': 'a fix attempt is already active for this group'}), 409
-        if result.outcome == FixRequestOutcome.GROUP_NOT_FOUND:
-            return jsonify({'error': 'group not found'}), 404
-        if result.outcome == FixRequestOutcome.TEMPLATE_UNREADABLE:
-            return jsonify({'error': 'fix prompt template could not be read'}), 500
-        # NOT_CONFIGURED can't happen here since chisel_public_url was checked above.
-        return jsonify({'error': 'fix request failed'}), 500
-
-    @app.post('/api/fix-attempts/<job_id>/cancel')
-    async def api_cancel_fix_attempt(job_id: str):  # pylint: disable=too-many-return-statements
-        # Same precedence as /fix: unknown job -> 404 before the token is checked;
-        # then 401; then 403 when CHISEL_ALLOWED_USERS is set and excludes the caller,
-        # since anyone who can't request a fix shouldn't be able to withdraw one either.
-        if tracker.get_fix_attempt(job_id) is None:
-            return jsonify({'error': 'unknown job_id'}), 404
-        discord_id = _require_authenticated_discord_id(tracker)
-        if not isinstance(discord_id, str):
-            return discord_id
-        if allowed_users and discord_id not in allowed_users:
-            return jsonify({'error': 'discord_id not authorized to cancel fixes'}), 403
-
-        actor = await _resolve_actor(discord_id)
-        result = tracker.cancel_fix_attempt(job_id, actor=actor)
-        if result.outcome == CancelFixOutcome.NOT_FOUND:
-            return jsonify({'error': 'unknown job_id'}), 404
-        if result.outcome == CancelFixOutcome.NOT_PENDING:
-            return jsonify({
-                'error': f'only a pending fix attempt can be cancelled; this one is {result.status}'
-            }), 409
-        status = tracker.get_fix_attempt(job_id)
-        if status is None:  # unreachable: fix attempts are never deleted
-            return jsonify({'error': 'unknown job_id'}), 404
-        logger.info("Fix attempt %s for group %s cancelled by %s",
-                    job_id, status.fingerprint[:8], discord_id)
-        if bot is not None:
-            # Clears the working reaction. The requester is only DMed when someone
-            # else cancelled their job; they already know if they did it themselves.
-            requester = (result.requested_by_discord_id
-                         if result.requested_by_discord_id != discord_id else None)
-            _track_task(asyncio.create_task(bot.on_fix_attempt_completed(
-                status.fingerprint, 'cancelled', status.message or '', '', None, requester,
-            )))
-        return jsonify(_fix_attempt_to_json(status))
-
     # Quart's default error pages are HTML. For /api/* that means a typo'd path or an
     # unhandled DB error reaches the CLI as a wall of markup it can't pull a message
     # out of, so it falls back to printing a bare "HTTP 404". Everything under /api
-    # answers in the same {"error": ...} shape the routes above use; other prefixes
-    # (/ingest, /chisel/*) keep Quart's defaults.
+    # answers in the same {"error": ...} shape the routes above use; /ingest keeps
+    # Quart's defaults.
     def _is_api_request() -> bool:
         return request.path.startswith('/api/')
 
@@ -580,20 +397,6 @@ async def _expiry_loop(tracker: Tracker, bot: Optional["ExceptionBot"] = None) -
             if bot is not None:
                 for msg_id in result.get("discord_message_ids", []):
                     _track_task(asyncio.create_task(bot.delete_channel_message(msg_id)))
-            timed_out = tracker.timeout_stale_fix_attempts()
-            if timed_out:
-                logger.info('Timed out %d stale fix attempt(s)', len(timed_out))
-                if bot is not None:
-                    for _job_id, fingerprint, requester_discord_id in timed_out:
-                        _track_task(asyncio.create_task(
-                            bot.on_fix_attempt_completed(
-                                fingerprint, 'failure',
-                                'Timed out: no response received',
-                                '',
-                                None,
-                                requester_discord_id,
-                            )
-                        ))
         except Exception:  # pylint: disable=broad-exception-caught
             logger.exception('Expiry task failed')
         await asyncio.sleep(3600)
@@ -658,8 +461,7 @@ async def main():
         "  DISCORD_TOKEN=%s\n"
         "  DISCORD_CHANNEL=%s\n"
         "  DISCORD_REFRESH_PERIOD_SECONDS=%s\n"
-        "  SLASH_COMMAND_PREFIX=%s\n"
-        "  CHISEL_PUBLIC_URL=%s",
+        "  SLASH_COMMAND_PREFIX=%s",
         config.db_path,
         ','.join(config.app_packages),
         config.expiry_days,
@@ -669,7 +471,6 @@ async def main():
         channel_id if discord_token else '(not set)',
         refresh_period if discord_token else '(not set)',
         repr(slash_command_prefix) if discord_token else '(not set)',
-        config.chisel_public_url or '(not set)',
     )
 
     tracker = Tracker(config)
@@ -685,11 +486,7 @@ async def main():
     if discord_token:
         from bot import ExceptionBot  # pylint: disable=import-outside-toplevel
         bot = ExceptionBot(tracker, channel_id, refresh_period, slash_command_prefix, config)
-    app = create_app(
-        tracker, bot, verbose=config.verbose, chisel_public_url=config.chisel_public_url,
-        chisel_allowed_users=config.chisel_allowed_users,
-        chisel_fix_prompt_path=config.chisel_fix_prompt_path,
-    )
+    app = create_app(tracker, bot, verbose=config.verbose)
 
     try:
         await _run_until_stopped(app, port, bot, discord_token, stop)

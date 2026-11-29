@@ -12,7 +12,6 @@ import json
 import logging
 import sys
 import os
-import sqlite3
 import time
 import zlib
 
@@ -387,7 +386,7 @@ def test_descriptive_columns_track_the_newest_occurrence(fresh_api):
 
 
 def test_canonical_trace_tracks_the_newest_occurrence(fresh_api):
-    """Chisel is handed current line numbers, not the first sighting's."""
+    """Details show current line numbers, not the first sighting's."""
     moved = copy.deepcopy(_WRAPPED_EVENT)
     moved['exception']['frames'][0]['line'] = 999
     fp, _ = fresh_api.ingest_event(parse_event(_WRAPPED_EVENT))
@@ -465,146 +464,6 @@ def test_raw_event_cap_is_per_server_and_hour(fresh_api):
     row = fresh_api._conn.execute(  # pylint: disable=protected-access
         "SELECT raw_event FROM occurrences WHERE server = 'valley-9'").fetchone()
     assert row['raw_event'] is not None
-
-
-# ---------------------------------------------------------------------------
-# Schema migration of a database created before these columns
-# ---------------------------------------------------------------------------
-
-def _create_pre_migration_db(db_path: str) -> None:
-    """Create the two tables as they stood before the log-context columns.
-
-    Spelled out rather than derived from the current schema, so it keeps describing
-    the old deployment as the current schema moves on. _create_tables uses CREATE
-    TABLE IF NOT EXISTS, so it leaves these alone and fills in the rest.
-    has_activity is omitted too, covering the oldest migration entry as well.
-    """
-    conn = sqlite3.connect(db_path)
-    conn.executescript("""
-        CREATE TABLE error_groups (
-            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-            fingerprint        TEXT NOT NULL UNIQUE,
-            exception_class    TEXT NOT NULL,
-            message_template   TEXT NOT NULL,
-            canonical_frames   TEXT NOT NULL,
-            canonical_trace    TEXT NOT NULL,
-            logger             TEXT NOT NULL,
-            first_seen         INTEGER NOT NULL,
-            last_seen          INTEGER NOT NULL,
-            total_count        INTEGER NOT NULL DEFAULT 0,
-            status             TEXT NOT NULL DEFAULT 'active'
-                               CHECK (status IN ('active', 'muted', 'resolved')),
-            discord_message_id TEXT,
-            muted_by           TEXT,
-            muted_at           INTEGER,
-            resolved_by        TEXT,
-            resolved_at        INTEGER
-        );
-        CREATE TABLE occurrences (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            group_id   INTEGER NOT NULL REFERENCES error_groups(id) ON DELETE CASCADE,
-            server     TEXT NOT NULL,
-            timestamp  INTEGER NOT NULL,
-            message    TEXT NOT NULL
-        );
-    """)
-    conn.commit()
-    conn.close()
-
-
-def test_migration_adds_columns_to_a_pre_existing_database(tmp_path):
-    """Opening an older deployment's database must add the columns, not fail."""
-    db_path = str(tmp_path / 'old.db')
-    _create_pre_migration_db(db_path)
-
-    api = Tracker(TrackerConfig(db_path=db_path))
-    fp, is_new = api.ingest_event(parse_event(_WRAPPED_EVENT))
-    assert is_new is True
-    details = api.get_group_details(fp)
-    assert details.level == 'WARN'
-    assert len(details.cause_chain) == 2
-    api.close()
-
-    # Reopening an already-migrated DB is a no-op and must not raise. Ingesting
-    # again exercises the UPDATE path, and so the migrated has_activity column.
-    api2 = Tracker(TrackerConfig(db_path=db_path))
-    _, is_new_again = api2.ingest_event(parse_event(_WRAPPED_EVENT))
-    assert is_new_again is False
-    assert api2.get_group_details(fp).total_count == 2
-    api2.close()
-
-
-def test_migration_leaves_pre_existing_rows_readable(tmp_path):
-    """A row written before the columns existed reads back as empty, not NULL.
-
-    Its context cannot be recovered - it was discarded at ingest time - so it stays
-    empty until the group sees another occurrence.
-    """
-    db_path = str(tmp_path / 'rows.db')
-    _create_pre_migration_db(db_path)
-
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        "INSERT INTO error_groups (fingerprint, exception_class, message_template, "
-        "canonical_frames, canonical_trace, logger, first_seen, last_seen, total_count, "
-        "status) VALUES (?, 'java.lang.RuntimeException', 'old', '[]', '[]', 'Monumenta', "
-        "1700000000, 1700000000, 1, 'active')",
-        ('f' * 64,)
-    )
-    conn.execute("INSERT INTO occurrences (group_id, server, timestamp, message) "
-                 "VALUES (1, 'valley', 1700000000, 'old raw')")
-    conn.commit()
-    conn.close()
-
-    api = Tracker(TrackerConfig(db_path=db_path))
-    details = api.get_group_details('f' * 64)
-    assert details.level == ''
-    assert details.log_message_template == ''
-    assert not details.cause_chain
-    assert details.latest_log_message == ''
-    assert api.get_recent_occurrences('f' * 64)[0].log_message == ''
-    # And the pre-existing row still takes updates, exercising has_activity too.
-    api.ingest_event(parse_event(REAL_NPE_ALLAY))
-    api.close()
-
-
-def test_pre_migration_row_is_backfilled_by_a_real_ingest(tmp_path):
-    """The production upgrade path end to end, with no blanking to simulate it.
-
-    An old-schema row, migrated on open, then met by an ordinary occurrence of the
-    exception it belongs to.
-    """
-    # Learn the fingerprint the way a caller would, rather than recomputing it.
-    probe = Tracker(TrackerConfig(db_path=':memory:'))
-    fingerprint, _ = probe.ingest_event(parse_event(_WRAPPED_EVENT))
-    probe.close()
-
-    db_path = str(tmp_path / 'upgrade.db')
-    _create_pre_migration_db(db_path)
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        "INSERT INTO error_groups (fingerprint, exception_class, message_template, "
-        "canonical_frames, canonical_trace, logger, first_seen, last_seen, total_count, "
-        "status) VALUES (?, ?, 'Task #<N> ...', '[]', '[]', 'Monumenta', "
-        "1700000000, 1700000000, 101, 'active')",
-        (fingerprint, _WRAPPED_EVENT['exception']['class_name'])
-    )
-    conn.commit()
-    conn.close()
-
-    api = Tracker(TrackerConfig(db_path=db_path))
-    assert not api.get_group_details(fingerprint).cause_chain
-
-    _, is_new = api.ingest_event(parse_event(_WRAPPED_EVENT))
-    assert is_new is False  # the pre-migration row, not a new group
-
-    details = api.get_group_details(fingerprint)
-    assert details.total_count == 102  # history preserved
-    assert details.level == 'WARN'
-    assert [c.class_name for c in details.cause_chain] == [
-        'java.lang.IllegalArgumentException', 'java.lang.NullPointerException',
-    ]
-    api.close()
 
 
 # ---------------------------------------------------------------------------

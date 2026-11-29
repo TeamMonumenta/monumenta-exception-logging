@@ -13,10 +13,8 @@ import json
 import secrets
 import sqlite3
 import time
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from enum import Enum
 from typing import Any, Optional
 
 from .config import TrackerConfig
@@ -60,43 +58,6 @@ class GroupSummary:
     # _row_to_summary that forgets the trace/cause columns fails loudly.
     owning_frame: Optional[FrameSummary]
     owning_cause_class: Optional[str]
-
-
-@dataclass
-class FixAttemptJob:
-    job_id: str
-    fingerprint: str
-    rendered_message: str
-
-
-@dataclass
-class FixAttemptStatus:
-    job_id: str
-    fingerprint: str
-    # 'pending' | 'running' | 'declined' | 'success' | 'failure' | 'cancelled'
-    status: str
-    message: Optional[str]
-    summary: Optional[str]
-    pr_url: Optional[str]
-    queued_at: datetime
-    started_at: Optional[datetime]
-    completed_at: Optional[datetime]
-
-
-FIX_ATTEMPT_STATUSES = ('pending', 'running', 'declined', 'success', 'failure', 'cancelled')
-
-
-class CancelFixOutcome(Enum):
-    CANCELLED = "cancelled"
-    NOT_FOUND = "not_found"
-    NOT_PENDING = "not_pending"  # already claimed by Chisel, or finished
-
-
-@dataclass
-class CancelFixResult:
-    outcome: CancelFixOutcome
-    requested_by_discord_id: Optional[str] = None
-    status: Optional[str] = None  # status after the call: 'cancelled', or why it wasn't
 
 
 @dataclass
@@ -167,20 +128,6 @@ def _causes_from_json(json_str: str) -> list[CauseSummary]:
         )
         for c in json.loads(json_str or '[]')
     ]
-
-
-def _row_to_fix_attempt_status(row: sqlite3.Row) -> FixAttemptStatus:
-    return FixAttemptStatus(
-        job_id=row['job_id'],
-        fingerprint=row['fingerprint'],
-        status=row['status'],
-        message=row['message'],
-        summary=row['summary'],
-        pr_url=row['pr_url'],
-        queued_at=_ts_to_dt(row['queued_at']),
-        started_at=_ts_to_dt(row['started_at']) if row['started_at'] is not None else None,
-        completed_at=_ts_to_dt(row['completed_at']) if row['completed_at'] is not None else None,
-    )
 
 
 def _clamp_int(value: int, minimum: int, maximum: int) -> int:
@@ -970,15 +917,6 @@ class Tracker:
 
     # --- Maintenance ---
 
-    def timeout_stale_fix_attempts(
-        self, timeout_seconds: int = 3600
-    ) -> list[tuple[str, str, Optional[str]]]:
-        """Mark pending/running fix attempts older than timeout_seconds as failed.
-
-        Returns list of (job_id, fingerprint, requested_by_discord_id).
-        """
-        return db.timeout_stale_fix_attempts(self._conn, timeout_seconds)
-
     def run_expiry(self) -> dict[str, Any]:
         """Delete occurrences, aggregates, and groups older than expiry_days, plus any
         API tokens past their own (unrelated) expires_at.
@@ -988,93 +926,6 @@ class Tracker:
         Returns row counts plus discord_message_ids for groups that had tracked messages.
         """
         return db.run_expiry(self._conn, self._config.expiry_days)
-
-    # --- Chisel fix attempts ---
-
-    def queue_fix_attempt(
-        self,
-        fingerprint: str,
-        rendered_message: str,
-        requested_by_discord_id: Optional[str] = None,
-    ) -> str:
-        """Queue a new fix attempt for the given group. Returns the new job_id (UUID)."""
-        job_id = str(uuid.uuid4())
-        db.insert_fix_attempt(
-            self._conn, job_id, fingerprint, rendered_message,
-            int(time.time()), requested_by_discord_id,
-        )
-        return job_id
-
-    def has_active_fix_attempt(self, fingerprint: str) -> bool:
-        """Return True if a pending or running fix attempt exists for this fingerprint."""
-        return db.has_active_fix_attempt(self._conn, fingerprint)
-
-    def get_fix_attempt(self, job_id: str) -> Optional[FixAttemptStatus]:
-        """Return a single fix attempt's current state, or None if job_id is unknown."""
-        row = db.get_fix_attempt(self._conn, job_id)
-        return _row_to_fix_attempt_status(row) if row is not None else None
-
-    def get_fix_attempts_for_group(
-        self, fingerprint: str, limit: int = 20
-    ) -> list[FixAttemptStatus]:
-        """Return fix attempt history for a group, newest first.
-
-        `limit` is clamped to the same hard cap as the other listing methods so an API
-        caller can page further back than the default 20 without being able to ask for
-        an unbounded result set.
-        """
-        limit = _clamp_int(limit, 0, _LIST_GROUPS_MAX_LIMIT)
-        rows = db.get_fix_attempts_for_group(self._conn, fingerprint, limit)
-        return [_row_to_fix_attempt_status(row) for row in rows]
-
-    def list_fix_attempts(
-        self, statuses: Optional[list[str]] = None, limit: int = 50
-    ) -> list[FixAttemptStatus]:
-        """Return fix attempts across every group, newest first.
-
-        `statuses` None or empty means every status. Raises ValueError for an unknown
-        status. `limit` is clamped like the other listing methods.
-        """
-        if statuses:
-            unknown = [st for st in statuses if st not in FIX_ATTEMPT_STATUSES]
-            if unknown:
-                raise ValueError(f"invalid status: {unknown[0]!r}")
-        limit = _clamp_int(limit, 0, _LIST_GROUPS_MAX_LIMIT)
-        rows = db.list_fix_attempts(self._conn, statuses or None, limit)
-        return [_row_to_fix_attempt_status(row) for row in rows]
-
-    def cancel_fix_attempt(self, job_id: str, actor: str = "unknown") -> CancelFixResult:
-        """Withdraw a pending fix attempt before Chisel claims it.
-
-        Only 'pending' can be cancelled: once Chisel has claimed a job there is no
-        channel to tell it to stop, so a running job is left to finish or time out.
-        The cancel is recorded as status 'cancelled' with "Cancelled by <actor>" as
-        its message, which also frees the group for a new fix request.
-        """
-        result = db.cancel_fix_attempt(
-            self._conn, job_id, f"Cancelled by {actor}", int(time.time()))
-        if result is None:
-            return CancelFixResult(CancelFixOutcome.NOT_FOUND)
-        cancelled, status, requester = result
-        return CancelFixResult(
-            CancelFixOutcome.CANCELLED if cancelled else CancelFixOutcome.NOT_PENDING,
-            requested_by_discord_id=requester,
-            status=status,
-        )
-
-    def claim_fix_attempt(self) -> Optional[FixAttemptJob]:
-        """Atomically claim the oldest pending fix attempt.
-
-        Marks it as 'running' and returns its data, or None if the queue is empty.
-        """
-        row = db.claim_fix_attempt(self._conn)
-        if row is None:
-            return None
-        return FixAttemptJob(
-            job_id=str(row["job_id"]),
-            fingerprint=str(row["fingerprint"]),
-            rendered_message=str(row["rendered_message"]),
-        )
 
     # --- Purge ---
 
@@ -1142,21 +993,3 @@ class Tracker:
         """
         result = db.run_expiry(self._conn, days)
         return result['error_groups'], result['discord_message_ids']
-
-    def complete_fix_attempt(
-        self,
-        job_id: str,
-        status: str,
-        message: str,
-        summary: str,
-        detail: str,
-        pr_url: Optional[str],
-    ) -> Optional[tuple[str, Optional[str]]]:
-        """Record the result of a fix attempt.
-
-        Returns (fingerprint, requested_by_discord_id), or None if the job_id is unknown
-        or the attempt was cancelled (see db.complete_fix_attempt).
-        """
-        return db.complete_fix_attempt(
-            self._conn, job_id, status, message, summary, detail, pr_url, int(time.time())
-        )

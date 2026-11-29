@@ -15,11 +15,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 import pytest
 from tracker.config import TrackerConfig
-from tracker.api import FixAttemptStatus, FrameSummary, GroupDetails, GroupSummary, \
-    OccurrenceSummary, Tracker
+from tracker.api import FrameSummary, GroupDetails, GroupSummary, OccurrenceSummary, Tracker
 from tracker.ingest import parse_event
 from server import (
-    _details_to_json, _fix_attempt_to_json, _occurrence_to_json, _summary_to_json, create_app,
+    _details_to_json, _occurrence_to_json, _summary_to_json, create_app,
 )
 from tests.fixtures import EXAMPLE_EVENT, EXAMPLE_EVENT_2
 
@@ -44,13 +43,9 @@ class _FakeBot:
 
     def __init__(self):
         self.edited: list[tuple[str, str]] = []
-        self.working_reactions: list[str] = []
 
     async def edit_exception_message(self, fingerprint: str, message_id: str) -> None:
         self.edited.append((fingerprint, message_id))
-
-    async def add_fix_working_reaction(self, fingerprint: str) -> None:
-        self.working_reactions.append(fingerprint)
 
     async def resolve_display_name(self, discord_id: str) -> str:
         return f"TestUser#{discord_id}"
@@ -189,32 +184,6 @@ def test_occurrence_to_json():
     data = _occurrence_to_json(o)
     assert data == {'timestamp': int(now.timestamp()), 'server': 'build',
                     'message': 'boom', 'log_message': ''}
-
-
-def test_fix_attempt_to_json_pending():
-    now = datetime(2024, 1, 1, tzinfo=timezone.utc)
-    s = FixAttemptStatus(
-        job_id="j1", fingerprint="f" * 64, status="pending", message=None, summary=None,
-        pr_url=None, queued_at=now, started_at=None, completed_at=None,
-    )
-    data = _fix_attempt_to_json(s)
-    assert data['status'] == 'pending'
-    assert data['started_at'] is None
-    assert data['completed_at'] is None
-    assert data['queued_at'] == int(now.timestamp())
-
-
-def test_fix_attempt_to_json_completed():
-    now = datetime(2024, 1, 1, tzinfo=timezone.utc)
-    s = FixAttemptStatus(
-        job_id="j1", fingerprint="f" * 64, status="success", message="fixed",
-        summary="did stuff", pr_url="https://github.com/x/y/pull/1",
-        queued_at=now, started_at=now, completed_at=now,
-    )
-    data = _fix_attempt_to_json(s)
-    assert data['pr_url'] == "https://github.com/x/y/pull/1"
-    assert data['started_at'] == int(now.timestamp())
-    assert data['completed_at'] == int(now.timestamp())
 
 
 # ===========================================================================
@@ -409,58 +378,6 @@ def test_get_occurrences_unknown_group_404():
         app = create_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups/deadbeef/occurrences')
-            assert resp.status_code == 404
-    _run(_inner())
-
-
-# ===========================================================================
-# GET /api/groups/<id>/fix-attempts and /api/fix-attempts/<job_id>
-# ===========================================================================
-
-def test_get_group_fix_attempts():
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        tracker.queue_fix_attempt(fp1, "msg", "123456789012345678")
-        app = create_app(tracker)
-        async with app.test_client() as client:
-            resp = await client.get(f'/api/groups/{fp1}/fix-attempts')
-            assert resp.status_code == 200
-            data = await resp.get_json()
-            assert len(data['fix_attempts']) == 1
-    _run(_inner())
-
-
-def test_get_group_fix_attempts_unknown_group_404():
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
-        async with app.test_client() as client:
-            resp = await client.get('/api/groups/deadbeef/fix-attempts')
-            assert resp.status_code == 404
-    _run(_inner())
-
-
-def test_get_single_fix_attempt():
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        job_id = tracker.queue_fix_attempt(fp1, "msg", "123456789012345678")
-        app = create_app(tracker)
-        async with app.test_client() as client:
-            resp = await client.get(f'/api/fix-attempts/{job_id}')
-            assert resp.status_code == 200
-            data = await resp.get_json()
-            assert data['job_id'] == job_id
-    _run(_inner())
-
-
-def test_get_single_fix_attempt_unknown_404():
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
-        async with app.test_client() as client:
-            resp = await client.get('/api/fix-attempts/no-such-job')
             assert resp.status_code == 404
     _run(_inner())
 
@@ -714,203 +631,6 @@ def test_mute_works_with_discord_entirely_disabled():
                 f'/api/groups/{fp1}/mute', headers=_bearer(tracker)
             )
             assert resp.status_code == 200
-    _run(_inner())
-
-
-# ===========================================================================
-# POST /api/groups/<id>/fix: status-code precedence
-# ===========================================================================
-
-@pytest.fixture
-def prompt_path(tmp_path):
-    path = tmp_path / "fix_exception_prompt.md"
-    path.write_text("Fix {exception_class}", encoding="utf-8")
-    return str(path)
-
-
-def test_fix_unknown_group_404_before_other_checks():
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker, chisel_public_url=None)  # not configured either
-        async with app.test_client() as client:
-            resp = await client.post(
-                '/api/groups/deadbeef/fix', headers=_bearer(tracker)
-            )
-            assert resp.status_code == 404
-    _run(_inner())
-
-
-def test_fix_missing_token_401():
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker, chisel_public_url="https://example.com")
-        async with app.test_client() as client:
-            resp = await client.post(f'/api/groups/{fp1}/fix')
-            assert resp.status_code == 401
-    _run(_inner())
-
-
-def test_fix_not_configured_503():
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker, chisel_public_url=None)
-        async with app.test_client() as client:
-            resp = await client.post(
-                f'/api/groups/{fp1}/fix', headers=_bearer(tracker)
-            )
-            assert resp.status_code == 503
-    _run(_inner())
-
-
-def test_fix_not_in_allowed_users_403(prompt_path):
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(
-            tracker, chisel_public_url="https://example.com",
-            chisel_allowed_users=["999999999999999999"],
-            chisel_fix_prompt_path=prompt_path,
-        )
-        async with app.test_client() as client:
-            resp = await client.post(
-                f'/api/groups/{fp1}/fix', headers=_bearer(tracker)
-            )
-            assert resp.status_code == 403
-    _run(_inner())
-
-
-def test_fix_in_allowed_users_200(prompt_path):
-    """The allow-list must be checked against the token's verified discord_id, not
-    against anything else. This is the positive case for test_fix_not_in_allowed_users_403
-    above, proving a match (not just a mismatch) is actually recognized."""
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(
-            tracker, chisel_public_url="https://example.com",
-            chisel_allowed_users=["123456789012345678"],
-            chisel_fix_prompt_path=prompt_path,
-        )
-        async with app.test_client() as client:
-            resp = await client.post(
-                f'/api/groups/{fp1}/fix',
-                headers=_bearer(tracker, discord_id='123456789012345678'),
-            )
-            assert resp.status_code == 200
-    _run(_inner())
-
-
-def test_fix_empty_allowed_users_means_no_restriction(prompt_path):
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(
-            tracker, chisel_public_url="https://example.com",
-            chisel_allowed_users=[], chisel_fix_prompt_path=prompt_path,
-        )
-        async with app.test_client() as client:
-            resp = await client.post(
-                f'/api/groups/{fp1}/fix', headers=_bearer(tracker)
-            )
-            assert resp.status_code == 200
-    _run(_inner())
-
-
-def test_fix_already_active_409(prompt_path):
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(
-            tracker, chisel_public_url="https://example.com", chisel_fix_prompt_path=prompt_path,
-        )
-        async with app.test_client() as client:
-            first = await client.post(
-                f'/api/groups/{fp1}/fix', headers=_bearer(tracker)
-            )
-            assert first.status_code == 200
-            second = await client.post(
-                f'/api/groups/{fp1}/fix', headers=_bearer(tracker)
-            )
-            assert second.status_code == 409
-    _run(_inner())
-
-
-def test_fix_template_unreadable_500():
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(
-            tracker, chisel_public_url="https://example.com",
-            chisel_fix_prompt_path="/no/such/path.md",
-        )
-        async with app.test_client() as client:
-            resp = await client.post(
-                f'/api/groups/{fp1}/fix', headers=_bearer(tracker)
-            )
-            assert resp.status_code == 500
-    _run(_inner())
-
-
-def test_fix_queued_returns_job_id(prompt_path):
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(
-            tracker, chisel_public_url="https://example.com", chisel_fix_prompt_path=prompt_path,
-        )
-        async with app.test_client() as client:
-            resp = await client.post(
-                f'/api/groups/{fp1}/fix', headers=_bearer(tracker)
-            )
-            assert resp.status_code == 200
-            data = await resp.get_json()
-            assert 'job_id' in data
-            status = tracker.get_fix_attempt(data['job_id'])
-            assert status is not None
-    _run(_inner())
-
-
-def test_fix_dispatches_working_reaction_when_bot_present(prompt_path):
-    """An API-queued fix must show the same in-flight marker the :wrench: path adds,
-    or the outcome emoji later appears with nothing having preceded it."""
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        fake_bot = _FakeBot()
-        app = create_app(
-            tracker, bot=fake_bot,  # type: ignore[arg-type]
-            chisel_public_url="https://example.com", chisel_fix_prompt_path=prompt_path,
-        )
-        async with app.test_client() as client:
-            resp = await client.post(
-                f'/api/groups/{fp1}/fix', headers=_bearer(tracker)
-            )
-            assert resp.status_code == 200
-            await asyncio.sleep(0.05)
-            assert fake_bot.working_reactions == [fp1]
-    _run(_inner())
-
-
-def test_fix_rejected_does_not_dispatch_working_reaction(prompt_path):
-    """A 409 must not leave a working marker on the message."""
-    async def _inner():
-        tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        tracker.queue_fix_attempt(fp1, "already running", "123456789012345678")
-        fake_bot = _FakeBot()
-        app = create_app(
-            tracker, bot=fake_bot,  # type: ignore[arg-type]
-            chisel_public_url="https://example.com", chisel_fix_prompt_path=prompt_path,
-        )
-        async with app.test_client() as client:
-            resp = await client.post(
-                f'/api/groups/{fp1}/fix', headers=_bearer(tracker)
-            )
-            assert resp.status_code == 409
-            await asyncio.sleep(0.05)
-            assert not fake_bot.working_reactions
     _run(_inner())
 
 

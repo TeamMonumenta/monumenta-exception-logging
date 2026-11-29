@@ -1,13 +1,13 @@
 # Database Schema
 
 SQLite database, WAL mode. All timestamps are Unix epoch seconds (INTEGER) unless noted.
-The schema is created and migrated by `server/tracker/db.py`; every table below is
-created with `IF NOT EXISTS` at startup, and columns added after the initial release
-are also applied to existing databases by `_migrate()` (see "Adding a column" below).
+The schema is created and migrated by `server/tracker/db.py`, through numbered schema
+versions (see "Schema versions" below).
 
 This document covers, in order: the tables, how a group's fingerprint is computed,
 which columns are identity and which are description, how the database survives a
-change to the fingerprinting rules, and the maintenance passes that run on a timer.
+change to the fingerprinting rules, the maintenance passes that run on a timer, and
+how the schema itself is versioned.
 
 ## Tables
 
@@ -120,7 +120,7 @@ CREATE INDEX idx_occurrences_server          ON occurrences(server);
 ```
 
 Rows here drive per-server breakdowns, the hourly timeline, the list of servers affected
-by a group, and the raw newest message shown in group details and handed to Chisel.
+by a group, and the raw newest message shown in group details.
 
 `timestamp` is the event's own `timestamp_ms` in seconds, clamped to at most 5 minutes
 (`_MAX_CLOCK_SKEW_S`) ahead of the server's clock. It is client-supplied on an
@@ -230,71 +230,6 @@ CREATE TABLE pending_discord_deletes (
 
 ---
 
-### `fix_attempts`
-
-Records of Chisel automated fix requests. One row per fix attempt, keyed by a UUID
-generated at queue time.
-
-```sql
-CREATE TABLE fix_attempts (
-    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id                   TEXT NOT NULL UNIQUE,          -- UUID generated at queue time; embedded in callback_url
-    fingerprint              TEXT NOT NULL,                 -- links to the exception group (not a FK)
-    status                   TEXT NOT NULL DEFAULT 'pending'
-                             CHECK (status IN ('pending', 'running', 'declined',
-                                               'success', 'failure', 'cancelled')),
-    rendered_message         TEXT NOT NULL,                 -- rendered fix_exception_prompt.md, stored at queue time
-    requested_by_discord_id  TEXT,                          -- Discord user snowflake who triggered the fix
-    message                  TEXT,                          -- short human-readable status (populated on completion)
-    summary                  TEXT,                          -- full agent narrative (populated on completion)
-    detail                   TEXT,                          -- step-by-step execution log (populated on completion)
-    pr_url                   TEXT,                          -- PR URL; only present on success
-    queued_at                INTEGER NOT NULL,              -- epoch seconds; set on insert
-    started_at               INTEGER,                       -- epoch seconds; set when Chisel claims the job
-    completed_at             INTEGER                        -- epoch seconds; set on callback receipt or timeout
-);
-
-CREATE INDEX idx_fix_attempts_fingerprint ON fix_attempts(fingerprint);
-CREATE INDEX idx_fix_attempts_status      ON fix_attempts(status, queued_at);
-```
-
-**Status lifecycle:**
-
-| Status | Description |
-|---|---|
-| `pending` | Queued; waiting for Chisel to poll |
-| `running` | Claimed by Chisel via `POST /chisel/poll`; processing in progress |
-| `declined` | Agent declined the task (wrong package, too complex, etc.) |
-| `success` | Agent created a PR; `pr_url` is populated |
-| `failure` | Agent failed, or the attempt timed out |
-| `cancelled` | Withdrawn via `POST /api/fix-attempts/<job_id>/cancel` while still `pending`; `message` is `Cancelled by <name>` |
-
-**Notes:**
-
-- At most one `pending` or `running` attempt exists per fingerprint at a time; both the
-  `:wrench:` reaction and `POST /api/groups/<id>/fix` check for one before queueing.
-- `fingerprint` is a plain TEXT column, not a foreign key. Fix attempt rows are
-  intentionally not cascade-deleted when the parent error group expires; they accumulate
-  for the `/fix-history` slash command and `GET /api/groups/<id>/fix-attempts`.
-- `fingerprint` is remapped by the startup fingerprint migration whenever the parent
-  group's fingerprint changes, so attempts always refer to the current fingerprint.
-- `rendered_message` is the fully rendered prompt template captured at queue time, not at
-  poll time. This is intentional: the state at the moment of the fix request is what
-  Chisel acts on.
-- Only a `pending` attempt can be cancelled. Chisel has no channel for being told to
-  stop, so a `running` one is left to finish or time out. A Chisel callback for a
-  `cancelled` attempt is rejected, so it can't be turned back into a result; a timed-out
-  `failure` can still be overwritten by a late callback.
-- A database created before `cancelled` existed has the old five-value `CHECK`. SQLite
-  can't alter a constraint in place, so `_migrate_fix_attempts_status` copies the rows
-  into a new table with the current definition and swaps it in, once, at startup.
-- Nothing reconciles a `running` job whose worker died, so the hourly maintenance pass
-  transitions any `pending` or `running` job older than 1 hour to `failure` with
-  `message = 'Timed out: no response received'` (see "Auto-expiry" below). Without that
-  sweep, such a job would block every further fix request for its group forever.
-
----
-
 ### `api_tokens`
 
 Bearer tokens for the network API (see NETWORK_API.md's "Attribution" section), minted
@@ -322,16 +257,6 @@ CREATE INDEX idx_api_tokens_expires_at ON api_tokens(expires_at);  -- for the ex
 - Maximum 20 rows per user, enforced by the API layer rather than a database constraint.
   Expired-but-not-yet-swept rows count against that cap; revoking clears them immediately.
 - Not subject to `EXPIRY_DAYS`; see "Auto-expiry" below for how tokens are swept.
-
----
-
-### Adding a column
-
-`_create_tables()` creates each table in full, but an existing database keeps whatever
-columns it already had. `_ADDED_COLUMNS` in `db.py` lists every column added after the
-initial schema and `_migrate()` applies each missing one with `ALTER TABLE`, so a new
-column must be declared in **both** places and must carry a `DEFAULT` - existing rows
-are not rewritten.
 
 ---
 
@@ -437,9 +362,9 @@ describe the newest one.
 
 Describing the newest occurrence rather than the first matters for two reasons:
 
-- **Line numbers go stale.** A group first seen six months ago would otherwise hand
-  Chisel a six-month-old stack trace, with line numbers that no longer correspond to
-  anything in the file it is being asked to edit.
+- **Line numbers go stale.** A group first seen six months ago would otherwise show a
+  six-month-old stack trace, with line numbers that no longer correspond to anything in
+  the current source.
 - **A frozen sample masks everything behind it.** Where one fingerprint covers several
   underlying faults - a wrapper whose trace has no application frames, so
   `extract_app_frames` falls back to platform frames identical for every failure - the
@@ -519,15 +444,13 @@ merges groups that a tightened rule (a new token type, say) should now consider 
    that is what populates the column for groups inserted before it existed, since ingest
    writes `signature` only on insert. Nothing else about the row changes.
 3. If no other group has the new fingerprint, update the row in place: `fingerprint`,
-   `message_template`, a freshly built `signature`, and `has_activity = 1`. Any
-   `fix_attempts` rows referencing the old fingerprint are remapped to the new one.
+   `message_template`, a freshly built `signature`, and `has_activity = 1`.
 4. If another group already has the new fingerprint, fold this group (the "loser") into
    that group (the "winner"):
    - Add `total_count` and widen `first_seen` / `last_seen` on the winner, and set its
      `has_activity = 1`.
    - Re-parent all `occurrences` and merge `server_hour_counts` into the winner (upsert,
      summing counts), then delete the loser's `server_hour_counts` rows.
-   - Remap `fix_attempts.fingerprint` from the loser's fingerprint to the winner's.
    - If the loser had a `discord_message_id`: the winner adopts it when it has none of
      its own, otherwise the loser's is queued in `pending_discord_deletes`.
    - Delete the loser group row.
@@ -572,20 +495,29 @@ to the bot, which deletes the corresponding channel messages.
 `EXPIRY_DAYS`. Because the token sweep is keyed on wall-clock time rather than that
 window, it never expires a token early.
 
-The hourly task also times out stale fix attempts. Any `fix_attempts` row in `pending` or
-`running` status whose `queued_at` is older than 1 hour is transitioned to `failure`:
+---
 
-```sql
-UPDATE fix_attempts
-SET status = 'failure',
-    message = 'Timed out: no response received',
-    completed_at = :now
-WHERE status IN ('pending', 'running')
-  AND queued_at < :now - 3600;
-```
+## Schema versions
 
-For each timed-out attempt, the bot swaps the working reaction to the failure reaction on
-the associated exception group message and DMs the requester (if one was recorded).
+The version lives in `PRAGMA user_version`. `_MIGRATIONS` in `db.py` is a list of
+functions, each moving a database from version i to i+1 in one transaction; the first
+creates version 1 (`_SCHEMA_V1`). Startup applies whatever is missing, and refuses a
+database newer than the code.
+
+Version 1 is the schema the production databases had when versioning started, so it never
+changes (`tests/test_db.py` pins it). A database from before then has user_version 0 and
+the full version 1 schema already, because the old startup code added each new column as
+it appeared; version 1 adopts it after checking that every column is there, and refuses it
+otherwise. A schema change is a new function at the end of `_MIGRATIONS`, written statement
+by statement with `conn.execute`: `executescript()` would commit part way. Migrations run
+with foreign keys off, so rebuilding a table that SQLite can't `ALTER` doesn't
+cascade-delete the rows pointing at it; `PRAGMA foreign_key_check` runs before each one
+commits.
+
+| Version | Change |
+|---|---|
+| 1 | The schema as it stood, including the `fix_attempts` table of the Chisel integration |
+| 2 | Drops `fix_attempts` |
 
 ---
 
@@ -593,8 +525,8 @@ the associated exception group message and DMs the requester (if one was recorde
 
 ```sql
 PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
 PRAGMA synchronous = NORMAL;  -- safe with WAL; faster than FULL
+PRAGMA foreign_keys = ON;     -- after migrating, which needs it off
 ```
 
 `Tracker.close()` runs `PRAGMA wal_checkpoint(FULL)` before closing, so a clean shutdown

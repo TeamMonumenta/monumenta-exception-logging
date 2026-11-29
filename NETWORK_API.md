@@ -1,7 +1,7 @@
 # Network API
 
 `server/server.py` exposes a set of `/api/*` HTTP routes on the same Quart app and
-port as `/ingest` and `/chisel/*`, for querying and mutating exception groups without
+port as `/ingest`, for querying and mutating exception groups without
 going through Discord. A zero-dependency Python CLI, `server/cli/exctl.py` (see
 [server/cli/README.md](server/cli/README.md) for usage), wraps this API.
 
@@ -15,8 +15,8 @@ curl -X POST http://localhost:8080/api/groups/95daa028/mute \
 ## Trust model
 
 Plain HTTP, same port as `/ingest`. Read endpoints (every `GET`) are unauthenticated.
-See [README.md](README.md#security) for the full threat model shared by `/ingest`,
-`/chisel/*`, and `/api/*`.
+See [README.md](README.md#security) for the full threat model shared by `/ingest` and
+`/api/*`.
 
 Mutations (every `POST`) require a bearer token (see "Attribution" below).
 
@@ -30,8 +30,7 @@ unknown, expired, or revoked gets `401 {"error": "invalid or expired token"}`. B
 carry a `WWW-Authenticate: Bearer` header. The token's bound `discord_id` is resolved
 to a display name for attribution: the guild member's display name (including
 nickname), falling back to the account's global display name, and to the raw ID string
-if Discord cannot resolve the user or is disabled. A fix request DMs the requester when
-the account is reachable.
+if Discord cannot resolve the user or is disabled.
 
 The token is minted in Discord, not over the API:
 
@@ -55,8 +54,7 @@ until they are.
 - Optional fields are always present, `null` when unset - never omitted.
 - Errors are `{"error": "..."}` with a non-2xx status, including for an unknown
   `/api/*` path (`404`), a wrong method (`405`), and an unhandled server-side error
-  (`500`). Only `/api/*` responds this way; `/ingest` and `/chisel/*` keep Quart's
-  default pages.
+  (`500`). Only `/api/*` responds this way; `/ingest` keeps Quart's default pages.
 - An unknown group is `404` before anything else is checked, so a bad `<id>` on a
   `POST` returns `404` rather than `401`, token or no token.
 
@@ -68,23 +66,13 @@ until they are.
 | `GET` | `/api/groups` | `status, server, search, new_within_hours, window_hours=24, sort, limit=50 (<=500), offset=0` | `{groups: [...], total: N}`, where `total` counts every group matching the filters, before `limit`/`offset`. |
 | `GET` | `/api/groups/<id>` | - | Full group details; `404` if unknown. See "Group details" below. |
 | `GET` | `/api/groups/<id>/occurrences` | `limit=20` (<=500) | `{occurrences: [...]}`, newest first. Each is `{timestamp, server, message, log_message}`, both messages raw and un-normalized. `log_message` is often where per-event context lives (Paper's scheduler puts the task id there). |
-| `GET` | `/api/groups/<id>/fix-attempts` | `limit=20` (<=500) | `{fix_attempts: [...]}`, newest first. |
-| `GET` | `/api/fix-attempts` | `status` (comma-separated, or `all`), `limit=50` (<=500) | `{fix_attempts: [...]}` across every group, newest first. `status=pending,running` is the live Chisel queue. Omitted or `all` means every status; an unknown status is `400`. |
-| `GET` | `/api/fix-attempts/<job_id>` | - | Single fix attempt; `404` if unknown. |
 | `GET` | `/api/servers` | - | `{"servers": [...]}` - every server that has ever contributed a retained occurrence, sorted. |
 | `POST` | `/api/groups/<id>/mute` | `Authorization: Bearer` | Updated group details JSON. |
 | `POST` | `/api/groups/<id>/unmute` | `Authorization: Bearer` | Also un-resolves, matching `/unmute`'s behavior, and clears both attributions. |
 | `POST` | `/api/groups/<id>/resolve` | `Authorization: Bearer` | Updated group details JSON. |
-| `POST` | `/api/fix-attempts/<job_id>/cancel` | `Authorization: Bearer` | Withdraws a `pending` attempt; returns the updated fix attempt with `status: "cancelled"` and `message: "Cancelled by <name>"`. `404` unknown job, `401` missing/invalid token, `403` token's `discord_id` not in `CHISEL_ALLOWED_USERS` (only when that list is non-empty), `409` the attempt isn't `pending` (Chisel has claimed it, or it has finished). |
-| `POST` | `/api/groups/<id>/fix` | `Authorization: Bearer` | `{"job_id": "..."}`. `404` unknown group, `401` missing/invalid token, `503` Chisel not configured, `403` token's `discord_id` not in `CHISEL_ALLOWED_USERS` (only when that list is non-empty), `409` a fix attempt is already active for the group. |
 
 Every successful group mutation also re-edits the group's Discord channel message, if it has
-one, so the two surfaces never disagree. A fix requested through
-`POST /api/groups/<id>/fix` gets the same Discord treatment as one triggered by the
-wrench reaction: the working emoji is added to the group's channel message while it
-runs, swapped for the outcome emoji on completion, and the requester is DMed. A
-cancel removes the working emoji without adding an outcome one, and DMs the requester
-only when someone else cancelled their job.
+one, so the two surfaces never disagree.
 
 ### `GET /api/groups` query parameters
 
@@ -132,16 +120,6 @@ frames are scheduler or future plumbing, and `owning_frame` is the useful one.
 Frame objects everywhere (`owning_frame`, `canonical_frames`, `canonical_trace`, and
 each cause's `frames`) carry `class_name`, `method`, `file` and `line`. The 24-hour and
 7-day windows here are fixed and ignore `window_hours`.
-
-### Fix attempts
-
-Every fix-attempt endpoint returns, per attempt, `{job_id, fingerprint, status,
-message, summary, pr_url, queued_at, started_at, completed_at}`. `status` is one of
-`pending`, `running`, `declined`, `success`, `failure`, `cancelled`; `message`,
-`summary` and `pr_url` are populated on completion, and `pr_url` only on `success`.
-A cancel sets only `message` and `completed_at`. The `detail` column that Chisel reports is
-stored but not served. See [SCHEMA.md](SCHEMA.md)'s `fix_attempts` section for the
-lifecycle, including the one-hour timeout.
 
 See also: [README.md](README.md) for the rest of the system, [server/cli/README.md](server/cli/README.md)
 for the `exctl` CLI that wraps this API, [PROTOCOL.md](PROTOCOL.md) for the wire

@@ -228,33 +228,3 @@ def test_edit_failure_counter_resets_after_a_success(fresh_api, bot):
     fake_message.edit = AsyncMock()
     asyncio.run(bot.edit_exception_message(fp, "111111111111111111"))
     assert bot._edit_failures == {}  # pylint: disable=protected-access
-
-
-# ===========================================================================
-# API-triggered fix requests get the same in-flight marker as the :wrench: path
-# ===========================================================================
-
-def test_add_fix_working_reaction_adds_the_configured_emoji(fresh_api, bot):
-    fp, _ = fresh_api.ingest_event(parse_event(EXAMPLE_EVENT))
-    fresh_api.set_discord_message_id(fp, "111111111111111111")
-
-    fake_message = AsyncMock()
-    fake_channel = AsyncMock()
-    fake_channel.fetch_message = AsyncMock(return_value=fake_message)
-    bot._get_channel = AsyncMock(return_value=fake_channel)  # pylint: disable=protected-access
-
-    asyncio.run(bot.add_fix_working_reaction(fp))
-
-    fake_message.add_reaction.assert_awaited_once_with(
-        bot._reaction_fix_working  # pylint: disable=protected-access
-    )
-
-
-def test_add_fix_working_reaction_noop_without_tracked_message(fresh_api, bot):
-    fp, _ = fresh_api.ingest_event(parse_event(EXAMPLE_EVENT))
-    fake_channel = AsyncMock()
-    bot._get_channel = AsyncMock(return_value=fake_channel)  # pylint: disable=protected-access
-
-    asyncio.run(bot.add_fix_working_reaction(fp))
-
-    fake_channel.fetch_message.assert_not_awaited()
