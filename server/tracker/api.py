@@ -61,6 +61,13 @@ class GroupSummary:
 
 
 @dataclass
+class ApiToken:
+    """Who a valid network API token belongs to, and whether it may change anything."""
+    discord_id: str
+    read_only: bool
+
+
+@dataclass
 class OccurrenceSummary:
     timestamp: datetime
     server: str
@@ -851,8 +858,11 @@ class Tracker:
 
     # --- Network API bearer tokens ---
 
-    def create_api_token(self, discord_id: str, ttl_hours: int) -> tuple[str, int]:
+    def create_api_token(
+        self, discord_id: str, ttl_hours: int, read_only: bool = False
+    ) -> tuple[str, int]:
         """Mint a new bearer token proving discord_id, valid for ttl_hours hours.
+        A read-only token can make every GET request and no POST.
 
         Returns (raw_token, expires_at_epoch_s). Only the token's SHA-256 hash is
         ever persisted; the raw value is returned once here and cannot be recovered
@@ -870,16 +880,17 @@ class Tracker:
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         created_at = int(time.time())
         expires_at = created_at + ttl_hours * 3600
-        db.create_api_token(self._conn, token_hash, discord_id, created_at, expires_at)
+        db.create_api_token(self._conn, token_hash, discord_id, created_at, expires_at,
+                            'read' if read_only else 'write')
         return token, expires_at
 
-    def verify_api_token(self, token: str) -> Optional[str]:
-        """Return the discord_id bound to token, or None if unknown/expired/revoked."""
+    def verify_api_token(self, token: str) -> Optional[ApiToken]:
+        """Return what token grants, or None if it is unknown, expired or revoked."""
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         row = db.get_api_token(self._conn, token_hash)
         if row is None or row['expires_at'] < int(time.time()):
             return None
-        return str(row['discord_id'])
+        return ApiToken(discord_id=str(row['discord_id']), read_only=row['scope'] == 'read')
 
     def revoke_api_tokens(self, discord_id: str) -> int:
         """Revoke every token belonging to discord_id. Returns the number revoked."""

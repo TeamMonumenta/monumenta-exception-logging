@@ -25,6 +25,10 @@ DEFAULT_TIMEOUT = 30
 # otherwise swallow every request to a local server.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+# The production trackers are behind Cloudflare, which refuses urllib's default
+# User-Agent with a 403 ("error code: 1010").
+_USER_AGENT = 'exctl'
+
 _VALID_STATUSES = ('active', 'muted', 'resolved', 'all')
 _VALID_SORTS = ('last_seen', 'first_seen', 'total_count', 'recent')
 
@@ -62,11 +66,16 @@ def request(
     response). Raises ApiError for any HTTP error status, connection failure, or
     timeout, with the server's JSON error message surfaced verbatim when present.
 
-    `token` is sent as `Authorization: Bearer <token>`, required by every
-    mutating endpoint (see NETWORK_API.md's "Attribution" section)."""
+    `token`, by default $EXCTL_API_TOKEN, is sent as `Authorization: Bearer <token>`.
+    Every endpoint but /api/health requires one (see NETWORK_API.md's "Attribution"
+    section)."""
     url = f"{base_url.rstrip('/')}{path}"
     data = json.dumps(body).encode('utf-8') if body is not None else None
-    headers: dict[str, str] = {'Content-Type': 'application/json'} if data is not None else {}
+    headers: dict[str, str] = {'User-Agent': _USER_AGENT}
+    if data is not None:
+        headers['Content-Type'] = 'application/json'
+    if token is None:
+        token = resolve_api_token(dict(os.environ))
     if token is not None:
         headers['Authorization'] = f'Bearer {token}'
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -464,8 +473,7 @@ def dedupe_ids(ids: list[str]) -> list[str]:
 
 
 # Errors that would fail every remaining id the same way: no server, or a token
-# the server won't accept. Mutation routes check the group before the token, so
-# without stopping on 401 a bad token reads as a mix of 404s and 401s per id.
+# the server won't accept (401), or one that is read-only (403).
 _ABORTING_STATUSES = (None, 401, 403)
 
 
@@ -538,6 +546,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _HANDLERS[args.command](args, base_url, args.timeout)
     except ApiError as e:
         print(f"error: {e}", file=sys.stderr)
+        if e.status == 401:
+            print("Set $EXCTL_API_TOKEN to a token from /api-token create in Discord.",
+                  file=sys.stderr)
         return 1
     except BrokenPipeError:
         # `exctl list | head` closes the pipe early. Without this, Python reports

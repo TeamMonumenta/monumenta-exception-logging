@@ -3,7 +3,7 @@
 This document defines the JSON message format sent to the Python ingest server's
 `POST /ingest` endpoint. The Java plugin is the main producer and the heap-logger service
 is a second one (see "Synthetic exceptions from heap-logger" below); the server treats
-any sender that can reach the endpoint and POST this shape the same way.
+any sender that presents the ingest token and POSTs this shape the same way.
 
 ## Transport
 
@@ -17,12 +17,13 @@ any sender that can reach the endpoint and POST this shape the same way.
   schema below gets `400` with `{"error": [...]}` listing the validation errors; a body
   that is not JSON at all gets a plain `400`. The plugin logs a warning for any status
   other than 204 and drops the event.
-- **Authentication:** none. The ingest server listens on plain HTTP with no auth.
-  Security is provided entirely by the Kubernetes network boundary - the service is not
-  exposed outside the cluster. This avoids per-request TLS/crypto overhead and removes
-  secret management from the plugin. Because the endpoint is unauthenticated, the server
-  enforces its own bounds on what it stores rather than trusting the sender (see
-  "Server-side limits" below).
+- **Authentication:** `Authorization: Bearer <token>`, where the token is the tracker's
+  shared ingest token (`INGEST_TOKEN` on the server, `EXCEPTLOG_INGEST_TOKEN` in the
+  plugin). Anything else gets `401` and is not stored. The endpoint is plain HTTP on the
+  server's internal port, which is never exposed outside the cluster. Every server sends
+  the same token, so it shows that a sender is one of ours, not that it is well behaved:
+  the server still enforces its own bounds on what it stores (see "Server-side limits"
+  below).
 - **Fire-and-forget:** the plugin POSTs from a single daemon thread, never from the
   server thread, and does not retry. A failed send logs one warning and the event is gone.
 - **Rate limit:** at most 20 events per second per server process. The counter resets
@@ -91,8 +92,9 @@ not rejected.
 
 ### Server-side limits
 
-`/ingest` is unauthenticated, so the sender's own budgets are a convention, not a
-guarantee. The server applies its own, in `tracker/ingest.py`:
+The sender's own budgets are a convention, not a guarantee: every server shares one
+ingest token, so a misbehaving plugin build is accepted like any other. The server
+applies its own, in `tracker/ingest.py`:
 
 | Limit | Value | Applies to |
 |---|---|---|

@@ -16,6 +16,7 @@ import org.slf4j.Logger;
  * variable does.
  *
  * @param ingestUrl    validated exception ingest URL, or null if reporting is disabled
+ * @param ingestToken  the tracker's shared ingest token, or null if unset
  * @param serverName   identity sent with every event
  * @param verbose      initial verbose-logging state
  * @param minLevel     lowest level reported; never OFF
@@ -24,6 +25,7 @@ import org.slf4j.Logger;
  */
 public record ReporterConfig(
 	@Nullable String ingestUrl,
+	@Nullable String ingestToken,
 	String serverName,
 	boolean verbose,
 	Level minLevel,
@@ -32,6 +34,7 @@ public record ReporterConfig(
 ) {
 	public static ReporterConfig fromEnv(Logger logger) {
 		String rawIngestUrl = System.getenv("EXCEPTLOG_INGEST_URL");
+		String rawIngestToken = System.getenv("EXCEPTLOG_INGEST_TOKEN");
 		String rawServerName = System.getenv("EXCEPTLOG_SERVER_NAME");
 		String rawVerbose = System.getenv("EXCEPTLOG_VERBOSE");
 		String rawMinLevel = System.getenv("EXCEPTLOG_MIN_LEVEL");
@@ -55,6 +58,7 @@ public record ReporterConfig(
 		}
 
 		logger.info("  EXCEPTLOG_INGEST_URL=" + orNotSet(rawIngestUrl));
+		logger.info("  EXCEPTLOG_INGEST_TOKEN=" + (rawIngestToken == null || rawIngestToken.isBlank() ? "(not set)" : "(set)"));
 		logger.info("  EXCEPTLOG_SERVER_NAME=" + (rawServerName != null ? rawServerName : "(not set, will use hostname)"));
 		logger.info("  EXCEPTLOG_VERBOSE=" + orNotSet(rawVerbose) + " → verbose=" + verbose);
 		logger.info("  EXCEPTLOG_MIN_LEVEL=" + orNotSet(rawMinLevel) + " → minLevel=" + minLevel);
@@ -82,9 +86,14 @@ public record ReporterConfig(
 			}
 		}
 
+		String ingestToken = rawIngestToken == null || rawIngestToken.isBlank() ? null : rawIngestToken.trim();
+		if (ingestUrl != null && ingestToken == null) {
+			logger.warn("EXCEPTLOG_INGEST_TOKEN not set; a tracker that requires it will refuse every exception sent to it.");
+		}
+
 		String heaplogUrl = rawHeaplogUrl == null || rawHeaplogUrl.isBlank() ? null : rawHeaplogUrl;
 
-		return new ReporterConfig(ingestUrl, serverName, verbose, minLevel, heaplogUrl, autoHeapDump);
+		return new ReporterConfig(ingestUrl, ingestToken, serverName, verbose, minLevel, heaplogUrl, autoHeapDump);
 	}
 
 	private static boolean isTruthy(@Nullable String value) {

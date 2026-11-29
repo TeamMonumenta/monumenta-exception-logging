@@ -200,11 +200,18 @@ def _drop_fix_attempts(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE fix_attempts")
 
 
+def _add_token_scope(conn: sqlite3.Connection) -> None:
+    # Tokens minted before scopes existed could already mutate, so they stay 'write'.
+    conn.execute("ALTER TABLE api_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'write' "
+                 "CHECK (scope IN ('read', 'write'))")
+
+
 # Each entry moves the database from version i to i+1; the first creates it. Never
 # edit or remove one: databases at every version may exist.
 _MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     _create_v1,
     _drop_fix_attempts,
+    _add_token_scope,
 ]
 
 SCHEMA_VERSION = len(_MIGRATIONS)
@@ -551,13 +558,13 @@ def run_expiry(conn: sqlite3.Connection, expiry_days: int = 14) -> dict[str, Any
 
 def create_api_token(
     conn: sqlite3.Connection, token_hash: str, discord_id: str,
-    created_at: int, expires_at: int,
+    created_at: int, expires_at: int, scope: str,
 ) -> None:
     with conn:
         conn.execute(
-            "INSERT INTO api_tokens (token_hash, discord_id, created_at, expires_at) "
-            "VALUES (?, ?, ?, ?)",
-            (token_hash, discord_id, created_at, expires_at)
+            "INSERT INTO api_tokens (token_hash, discord_id, created_at, expires_at, scope) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (token_hash, discord_id, created_at, expires_at, scope)
         )
 
 
@@ -570,13 +577,13 @@ def count_api_tokens(conn: sqlite3.Connection, discord_id: str) -> int:
 
 
 def get_api_token(conn: sqlite3.Connection, token_hash: str) -> Optional[sqlite3.Row]:
-    """Return the (discord_id, expires_at) row for a token hash, or None if unknown.
+    """Return the (discord_id, expires_at, scope) row for a token hash, or None if unknown.
 
     Does not check expiry; an expired-but-not-yet-swept row is still returned so
     callers can distinguish "expired" from "never existed" if they need to.
     """
     return conn.execute(
-        "SELECT discord_id, expires_at FROM api_tokens WHERE token_hash = ?",
+        "SELECT discord_id, expires_at, scope FROM api_tokens WHERE token_hash = ?",
         (token_hash,)
     ).fetchone()
 

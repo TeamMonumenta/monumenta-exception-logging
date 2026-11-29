@@ -173,7 +173,9 @@ def _resolve_token_ttl(requested: Optional[int], default: int, maximum: int) -> 
     return max(1, min(hours, max(1, maximum)))
 
 
-def _format_api_token_created_message(token: str, expires_at: int, prefix: str) -> str:
+def _format_api_token_created_message(
+    token: str, expires_at: int, prefix: str, read_only: bool = False
+) -> str:
     """Render the ephemeral reply for `/api-token create`.
 
     The token is wrapped in inline code *inside* the spoiler (`` ||`token`|| ``, not
@@ -186,10 +188,11 @@ def _format_api_token_created_message(token: str, expires_at: int, prefix: str) 
     produce that literal instead of interpolating (the actual secret only appears once,
     in the spoiler above).
     """
+    kind = "Read-only token" if read_only else "Token"
     return (
-        f"Token (expires <t:{expires_at}:R>), shown once, copy it now:\n"
+        f"{kind} (expires <t:{expires_at}:R>), shown once, copy it now:\n"
         f"||`{token}`||\n"
-        f"Set it as `EXCTL_API_TOKEN` (or pass `--token`) for `exctl`, or send it "
+        f"Set it as `EXCTL_API_TOKEN` for `exctl`, or send it "
         f"as `Authorization: Bearer {{token}}` directly. "
         f"Use `/{prefix}api-token revoke` to invalidate every token you've minted."
     )
@@ -1019,10 +1022,12 @@ class ExceptionBot(commands.Bot):
         @app_commands.describe(
             lifetime_hours=f"Hours until the token expires (default "
                            f"{self._api_token_default_ttl_hours}, max "
-                           f"{self._api_token_max_ttl_hours})"
+                           f"{self._api_token_max_ttl_hours})",
+            read_only="Only allow reading, not muting or resolving (default: false)",
         )
         async def api_token_create(
-            interaction: discord.Interaction, lifetime_hours: Optional[int] = None
+            interaction: discord.Interaction, lifetime_hours: Optional[int] = None,
+            read_only: bool = False,
         ) -> None:
             await interaction.response.defer(ephemeral=True)
             ttl_hours = _resolve_token_ttl(
@@ -1030,12 +1035,14 @@ class ExceptionBot(commands.Bot):
             )
             discord_id = str(interaction.user.id)
             try:
-                token, expires_at = self.tracker.create_api_token(discord_id, ttl_hours)
+                token, expires_at = self.tracker.create_api_token(
+                    discord_id, ttl_hours, read_only=read_only)
             except ValueError as exc:
                 await interaction.followup.send(str(exc), ephemeral=True)
                 return
             await interaction.followup.send(
-                _format_api_token_created_message(token, expires_at, p), ephemeral=True
+                _format_api_token_created_message(token, expires_at, p, read_only),
+                ephemeral=True
             )
 
         @api_token_group.command(

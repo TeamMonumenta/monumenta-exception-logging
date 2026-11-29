@@ -23,7 +23,8 @@ public class ExceptionReporterPaper extends JavaPlugin {
 		String ingestUrl = config.ingestUrl();
 		String heaplogUrl = config.heaplogUrl();
 		if (heaplogUrl != null && ingestUrl != null) {
-			HeapDumpIntegration heapDump = new HeapDumpIntegration(config.serverName(), heaplogUrl, ingestUrl, getLogger(), this);
+			HeapDumpIntegration heapDump = new HeapDumpIntegration(config.serverName(), heaplogUrl, ingestUrl,
+				config.ingestToken(), getLogger(), this);
 			mHeapDumpIntegration = heapDump;
 			getLogger().info("  HeapDump integration active (log watcher enabled)");
 			if (config.autoHeapDump()) {

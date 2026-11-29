@@ -27,11 +27,16 @@ Content-Type: application/json
 {
   "heapdump_path": "plugins/spark/heap-2026-04-30_23.26.24.hprof",
   "exception_logger_url": "http://exception-logger.play.svc.cluster.local/ingest",
+  "exception_logger_token": "<the tracker's ingest token>",
   "server_id": "survival-0"
 }
 ```
 
 Returns HTTP 202 immediately. The job is queued for background processing.
+
+`exception_logger_token` is the token the plugin sends with its own events
+(`EXCEPTLOG_INGEST_TOKEN`), passed through so that heap-logger's reports are accepted by the
+same tracker. It is optional; without it the reports go out with no `Authorization` header.
 
 `heapdump_path` is the relative path as logged by spark. heap-logger strips the directory
 component and resolves the filename against `HEAPLOG_HEAPDUMP_DIR`.

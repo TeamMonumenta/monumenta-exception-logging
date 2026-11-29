@@ -65,6 +65,9 @@ async def _worker() -> None:
 async def _process(job: dict) -> None:
     raw_path: str = job["heapdump_path"]
     exception_logger_url: str = job["exception_logger_url"]
+    # The tracker's ingest token, passed through from the plugin. Absent from plugins
+    # older than ingest tokens, whose tracker didn't ask for one.
+    exception_logger_token: str | None = job.get("exception_logger_token")
     server_id: str = job["server_id"]
 
     filename = os.path.basename(raw_path)
@@ -115,7 +118,8 @@ async def _process(job: dict) -> None:
     log.info("found %d leak pattern(s), reporting to %s", len(patterns), exception_logger_url)
     timestamp_ms = int(time.time() * 1000)
     for pattern in patterns:
-        await _post_exception(exception_logger_url, _build_exception(pattern, server_id, timestamp_ms))
+        await _post_exception(exception_logger_url, exception_logger_token,
+                              _build_exception(pattern, server_id, timestamp_ms))
 
 
 def _sweep_processed(processed_dir: str) -> None:
@@ -160,11 +164,12 @@ def _build_exception(pattern: dict, server_id: str, timestamp_ms: int) -> dict:
     }
 
 
-async def _post_exception(url: str, payload: dict) -> None:
+async def _post_exception(url: str, token: str | None, payload: dict) -> None:
     assert _http_session is not None
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
-        async with _http_session.post(url, json=payload) as resp:
-            if resp.status not in (200, 201, 202):
+        async with _http_session.post(url, json=payload, headers=headers) as resp:
+            if resp.status not in (200, 201, 202, 204):
                 body = await resp.text()
                 log.warning("exception-logger returned %d: %.200s", resp.status, body)
     except Exception as e:

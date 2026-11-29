@@ -19,7 +19,7 @@ public final class ExceptionReporter {
 	private final ExceptionAppender mAppender;
 
 	private ExceptionReporter(String ingestUrl, ReporterConfig config, Logger logger) {
-		mSender = new HttpSender(ingestUrl, logger);
+		mSender = new HttpSender(ingestUrl, config.ingestToken(), logger);
 		mAppender = new ExceptionAppender(config.serverName(), mSender, config.minLevel(), logger);
 		mAppender.start();
 

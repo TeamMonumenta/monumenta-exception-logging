@@ -1,4 +1,38 @@
-# Ingest endpoint for Minecraft servers
+# The network API, for exctl and other tools. Every request but /api/health needs a
+# token from /ex_play_api-token create in Discord.
+
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: exception-logger
+  namespace: play
+spec:
+  ingressClassName: nginx
+  tls:
+  - hosts:
+    - exceptions-play-api.playmonumenta.com
+  rules:
+  - host: exceptions-play-api.playmonumenta.com
+    http:
+      paths:
+        - pathType: Prefix
+          path: "/api/"
+          backend:
+            service:
+              name: exception-logger
+              port:
+                name: api
+
+---
+
+# Port 80 is the ingest endpoint for the servers' plugins and heap-logger
+# (http://exception-logger.<namespace>/ingest), which need the shared ingest token.
+# It must never be exposed outside the cluster.
+#
+# The ingest token is in the exception-logger-ingest secret, the same value in every
+# namespace, since the build shard in play reports to build's tracker. Create it in
+# each namespace with:
+#   kubectl create secret generic exception-logger-ingest --from-literal=token='<token>' -n <namespace>
 
 apiVersion: v1
 kind: Service
@@ -7,7 +41,11 @@ metadata:
   namespace: play
 spec:
   ports:
-  - port: 80
+  - name: ingest
+    port: 80
+    targetPort: 8081
+  - name: api
+    port: 8080
     targetPort: 8080
   selector:
     app: exception-logger
@@ -66,6 +104,13 @@ spec:
           value: "14"
         - name: PORT
           value: "8080"
+        - name: INTERNAL_PORT
+          value: "8081"
+        - name: INGEST_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: exception-logger-ingest
+              key: token
         # Log a formatted entry to stdout for every ingest submission.
         - name: VERBOSE
           value: "false"
@@ -89,6 +134,22 @@ spec:
             secretKeyRef:
               name: exception-logger
               key: discord-token
+        ports:
+        - containerPort: 8080
+        - containerPort: 8081
+        readinessProbe:
+          httpGet:
+            path: /api/health
+            port: 8080
+          periodSeconds: 30
+        livenessProbe:
+          httpGet:
+            path: /api/health
+            port: 8080
+          initialDelaySeconds: 60
+          periodSeconds: 60
+          timeoutSeconds: 10
+          failureThreshold: 5
         resources:
           limits:
             cpu: 250m

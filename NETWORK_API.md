@@ -1,30 +1,30 @@
 # Network API
 
-`server/server.py` exposes a set of `/api/*` HTTP routes on the same Quart app and
-port as `/ingest`, for querying and mutating exception groups without
+`server/server.py` exposes a set of `/api/*` HTTP routes on its public port (`PORT`,
+behind the ingress at `exceptions-<env>-api.playmonumenta.com`), for querying and mutating exception groups without
 going through Discord. A zero-dependency Python CLI, `server/cli/exctl.py` (see
 [server/cli/README.md](server/cli/README.md) for usage), wraps this API.
 
 ```bash
 curl http://localhost:8080/api/health
-curl 'http://localhost:8080/api/groups?status=active&sort=recent&limit=5'
+curl 'http://localhost:8080/api/groups?status=active&sort=recent&limit=5' \
+  -H 'Authorization: Bearer <token from /api-token create>'
 curl -X POST http://localhost:8080/api/groups/95daa028/mute \
   -H 'Authorization: Bearer <token from /api-token create>'
 ```
 
 ## Trust model
 
-Plain HTTP, same port as `/ingest`. Read endpoints (every `GET`) are unauthenticated.
-See [README.md](README.md#security) for the full threat model shared by `/ingest` and
-`/api/*`.
-
-Mutations (every `POST`) require a bearer token (see "Attribution" below).
+Every endpoint but `/api/health` requires a user's bearer token (see "Attribution"
+below). A read-only token can make every `GET` request; a `POST` with one gets
+`403 {"error": "this token is read-only"}`. `/ingest` is not on this port at all. See
+[README.md](README.md#security) for how the two ports and their tokens fit together.
 
 **There is no `/api/purge`.** Purge stays Discord-only, via `/purge`.
 
 ## Attribution
 
-All mutating (`POST`) endpoints require an `Authorization: Bearer <token>` header.
+Every endpoint but `/api/health` requires an `Authorization: Bearer <token>` header.
 Missing or malformed gets `401 {"error": "missing Authorization: Bearer token"}`;
 unknown, expired, or revoked gets `401 {"error": "invalid or expired token"}`. Both
 carry a `WWW-Authenticate: Bearer` header. The token's bound `discord_id` is resolved
@@ -36,7 +36,7 @@ The token is minted in Discord, not over the API:
 
 | Command | Description |
 |---|---|
-| `/api-token create [lifetime_hours]` | Mints a token bound to your Discord ID. Replies ephemerally with the raw token (shown once - it is never recoverable again, only re-mintable) and its expiry. `lifetime_hours` defaults to `API_TOKEN_DEFAULT_TTL_HOURS` and is clamped to `[1, API_TOKEN_MAX_TTL_HOURS]` rather than rejected out of range. Capped at 20 tokens per user; past that, minting fails until you revoke some. |
+| `/api-token create [lifetime_hours] [read_only]` | Mints a token bound to your Discord ID, read-only if `read_only` is true (default false). Replies ephemerally with the raw token (shown once - it is never recoverable again, only re-mintable) and its expiry. `lifetime_hours` defaults to `API_TOKEN_DEFAULT_TTL_HOURS` and is clamped to `[1, API_TOKEN_MAX_TTL_HOURS]` rather than rejected out of range. Capped at 20 tokens per user; past that, minting fails until you revoke some. |
 | `/api-token revoke` | Deletes every token you have minted. Use it if a token leaks. |
 
 Only the token's SHA-256 hash is ever persisted (the `api_tokens` table). Expired
@@ -55,8 +55,8 @@ until they are.
 - Errors are `{"error": "..."}` with a non-2xx status, including for an unknown
   `/api/*` path (`404`), a wrong method (`405`), and an unhandled server-side error
   (`500`). Only `/api/*` responds this way; `/ingest` keeps Quart's default pages.
-- An unknown group is `404` before anything else is checked, so a bad `<id>` on a
-  `POST` returns `404` rather than `401`, token or no token.
+- The token is checked before anything else: `401` for a missing or bad one, then `403`
+  for a read-only one on a `POST`, and only then `404` for an unknown group.
 
 ## Endpoints
 

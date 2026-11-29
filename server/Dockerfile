@@ -9,6 +9,6 @@ COPY tracker/ tracker/
 COPY cli/ cli/
 COPY server.py bot.py ./
 
-EXPOSE 8080
+EXPOSE 8080 8081
 
 CMD ["python", "server.py"]

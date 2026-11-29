@@ -1,4 +1,6 @@
-# Ingest endpoint for Minecraft servers
+# Port 80 is the ingest endpoint for Minecraft servers (internal port 8081), which
+# must stay inside the cluster. Port 8080 is the network API, /api/*, which is the
+# one to put behind an ingress if you want to reach it from outside.
 
 apiVersion: v1
 kind: Service
@@ -6,7 +8,11 @@ metadata:
   name: exception-logger
 spec:
   ports:
-  - port: 80
+  - name: ingest
+    port: 80
+    targetPort: 8081
+  - name: api
+    port: 8080
     targetPort: 8080
   selector:
     app: exception-logger
@@ -57,6 +63,16 @@ spec:
         #  value: "14"
         - name: PORT
           value: "8080"
+        - name: INTERNAL_PORT
+          value: "8081"
+        # The token every sender must present to /ingest; give the plugins the same
+        # value as EXCEPTLOG_INGEST_TOKEN. Create the secret with:
+        #   kubectl create secret generic exception-logger-ingest --from-literal=token='YOUR_TOKEN_HERE'
+        - name: INGEST_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: exception-logger-ingest
+              key: token
         # Log a formatted entry to stdout for every ingest submission.
         # Set to "false" to reduce log verbosity in production.
         - name: VERBOSE
@@ -85,6 +101,14 @@ spec:
             secretKeyRef:
               name: exception-logger
               key: discord-token
+        ports:
+        - containerPort: 8080
+        - containerPort: 8081
+        readinessProbe:
+          httpGet:
+            path: /api/health
+            port: 8080
+          periodSeconds: 30
         resources:
           limits:
             cpu: 250m

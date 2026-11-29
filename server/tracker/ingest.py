@@ -56,8 +56,8 @@ def _frames_to_json_shape(frames: Iterable[dict[str, Any]]) -> list[dict[str, An
     ]
 
 
-# Bounds on a stored cause chain. /ingest is unauthenticated, so the plugin's own
-# depth budget (PROTOCOL.md) is a convention, not a guarantee: these caps are what
+# Bounds on a stored cause chain. Every sender shares one ingest token, so the plugin's
+# own depth budget (PROTOCOL.md) is a convention, not a guarantee: these caps are what
 # stops a hand-crafted POST writing an unbounded chain into a single error_groups
 # row that every Discord refresh tick then re-parses.
 MAX_CAUSE_DEPTH = 4
@@ -100,7 +100,7 @@ RAW_EVENT_CAP = 50
 # flatten_cause_chain truncate the cause_chain column, not the stored payload.
 RAW_EVENT_MAX_BYTES = 65536
 
-# timestamp_ms is client-supplied on an unauthenticated endpoint, and it selects the
+# timestamp_ms is client-supplied, and it selects the
 # hour bucket that drives timelines, per-server counts and the raw_event cap. A caller
 # that steps it forward on every event lands in a fresh bucket each time, so the cap
 # never trips and the timeline extends indefinitely into the future. Only the future

@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 import pytest
 from tracker.config import TrackerConfig
-from tracker.api import Tracker
+from tracker.api import ApiToken, Tracker
 from bot import _format_api_token_created_message, _resolve_token_ttl
 
 
@@ -41,7 +41,7 @@ def test_create_expiry_matches_ttl(fresh_api):
 
 def test_verify_returns_the_bound_discord_id(fresh_api):
     token, _ = fresh_api.create_api_token("111222333", ttl_hours=24)
-    assert fresh_api.verify_api_token(token) == "111222333"
+    assert fresh_api.verify_api_token(token) == ApiToken("111222333", read_only=False)
 
 
 def test_verify_unknown_token_returns_none(fresh_api):
@@ -57,8 +57,8 @@ def test_two_tokens_for_the_same_user_are_distinct_and_both_valid(fresh_api):
     token1, _ = fresh_api.create_api_token("111", ttl_hours=24)
     token2, _ = fresh_api.create_api_token("111", ttl_hours=24)
     assert token1 != token2
-    assert fresh_api.verify_api_token(token1) == "111"
-    assert fresh_api.verify_api_token(token2) == "111"
+    assert fresh_api.verify_api_token(token1) == ApiToken("111", read_only=False)
+    assert fresh_api.verify_api_token(token2) == ApiToken("111", read_only=False)
 
 
 def test_only_the_hash_is_recoverable_not_the_raw_token(fresh_api):
@@ -88,7 +88,7 @@ def test_revoke_does_not_touch_another_users_tokens(fresh_api):
     theirs, _ = fresh_api.create_api_token("222", ttl_hours=24)
     fresh_api.revoke_api_tokens("111")
     assert fresh_api.verify_api_token(mine) is None
-    assert fresh_api.verify_api_token(theirs) == "222"
+    assert fresh_api.verify_api_token(theirs) == ApiToken("222", read_only=False)
 
 
 def test_revoke_with_no_tokens_returns_zero(fresh_api):
@@ -111,7 +111,7 @@ def test_cap_is_per_user(fresh_api):
         fresh_api.create_api_token("111", ttl_hours=24)
     # A different user is unaffected by "111" being at the cap.
     token, _ = fresh_api.create_api_token("222", ttl_hours=24)
-    assert fresh_api.verify_api_token(token) == "222"
+    assert fresh_api.verify_api_token(token) == ApiToken("222", read_only=False)
 
 
 def test_revoking_frees_up_the_cap(fresh_api):
@@ -119,7 +119,7 @@ def test_revoking_frees_up_the_cap(fresh_api):
         fresh_api.create_api_token("111", ttl_hours=24)
     fresh_api.revoke_api_tokens("111")
     token, _ = fresh_api.create_api_token("111", ttl_hours=24)
-    assert fresh_api.verify_api_token(token) == "111"
+    assert fresh_api.verify_api_token(token) == ApiToken("111", read_only=False)
 
 
 # ===========================================================================

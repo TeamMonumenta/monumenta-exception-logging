@@ -14,8 +14,8 @@ class TrackerConfig:
     # Discord user IDs allowed to run /purge. Empty list = no one can run it.
     purge_allowed_users: list[str] = field(default_factory=list[str])
     # Network API bearer tokens (see NETWORK_API.md's "Attribution" section).
-    api_token_default_ttl_hours: int = 24
-    api_token_max_ttl_hours: int = 168
+    api_token_default_ttl_hours: int = 30 * 24
+    api_token_max_ttl_hours: int = 365 * 24
 
 
 def from_env() -> TrackerConfig:
@@ -26,8 +26,8 @@ def from_env() -> TrackerConfig:
     expiry_days = int(os.environ.get("EXPIRY_DAYS", "14"))
     raw_purge = os.environ.get("DISCORD_PURGE_USERS", "")
     purge_allowed_users = [u.strip() for u in raw_purge.split(",") if u.strip()]
-    api_token_default_ttl_hours = int(os.environ.get("API_TOKEN_DEFAULT_TTL_HOURS", "24"))
-    api_token_max_ttl_hours = int(os.environ.get("API_TOKEN_MAX_TTL_HOURS", "168"))
+    api_token_default_ttl_hours = int(os.environ.get("API_TOKEN_DEFAULT_TTL_HOURS", "720"))
+    api_token_max_ttl_hours = int(os.environ.get("API_TOKEN_MAX_TTL_HOURS", "8760"))
     return TrackerConfig(
         db_path=db_path,
         app_packages=app_packages,

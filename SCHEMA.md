@@ -71,8 +71,8 @@ below for why the split runs where it does.
   `cause_chain`; notify rules don't.
 - `cause_chain`: the flattened `cause` chain of the newest occurrence, outermost cause
   first, excluding the exception itself. Capped on ingest at `MAX_CAUSE_DEPTH` causes of
-  `MAX_CAUSE_FRAMES` frames each (`tracker/ingest.py`); `/ingest` is unauthenticated, so
-  these caps are enforced server-side rather than trusting the sender's own budget.
+  `MAX_CAUSE_FRAMES` frames each (`tracker/ingest.py`), enforced server-side rather than
+  trusting the sender's own budget (see PROTOCOL.md, "Server-side limits").
 - `signature`: the exact inputs that produced `fingerprint`, as JSON. See "Regrouping"
   below.
 - `discord_message_id`: ID of the Discord channel message for this group. Set after the
@@ -123,8 +123,7 @@ Rows here drive per-server breakdowns, the hourly timeline, the list of servers 
 by a group, and the raw newest message shown in group details.
 
 `timestamp` is the event's own `timestamp_ms` in seconds, clamped to at most 5 minutes
-(`_MAX_CLOCK_SKEW_S`) ahead of the server's clock. It is client-supplied on an
-unauthenticated endpoint and it selects the hour bucket that drives timelines, per-server
+(`_MAX_CLOCK_SKEW_S`) ahead of the server's clock. It is client-supplied, and it selects the hour bucket that drives timelines, per-server
 counts and the `raw_event` cap, so a sender that steps it forward on every event would
 land in a fresh bucket each time - the cap would never trip and the timeline would extend
 indefinitely into the future. Only the future side needs bounding: a backdated event
@@ -233,14 +232,17 @@ CREATE TABLE pending_discord_deletes (
 ### `api_tokens`
 
 Bearer tokens for the network API (see NETWORK_API.md's "Attribution" section), minted
-by the `/api-token create` slash command and verified on every mutating `/api/*` request.
+by the `/api-token create` slash command and verified on every `/api/*` request but
+`/api/health`.
 
 ```sql
 CREATE TABLE api_tokens (
     token_hash  TEXT PRIMARY KEY,   -- SHA-256 hex of the raw token; the raw value is never stored
     discord_id  TEXT NOT NULL,      -- Discord user snowflake the token proves (stored as text)
     created_at  INTEGER NOT NULL,   -- epoch seconds
-    expires_at  INTEGER NOT NULL    -- epoch seconds; absolute, independent of EXPIRY_DAYS
+    expires_at  INTEGER NOT NULL,   -- epoch seconds; absolute, independent of EXPIRY_DAYS
+    scope       TEXT NOT NULL DEFAULT 'write'
+                CHECK (scope IN ('read', 'write'))  -- 'read': GET requests only
 );
 
 CREATE INDEX idx_api_tokens_discord_id ON api_tokens(discord_id);  -- for revoke_api_tokens
@@ -257,6 +259,8 @@ CREATE INDEX idx_api_tokens_expires_at ON api_tokens(expires_at);  -- for the ex
 - Maximum 20 rows per user, enforced by the API layer rather than a database constraint.
   Expired-but-not-yet-swept rows count against that cap; revoking clears them immediately.
 - Not subject to `EXPIRY_DAYS`; see "Auto-expiry" below for how tokens are swept.
+- `scope` is `read` for a token minted with `/api-token create read_only:True`. Tokens
+  from before the column existed could already mutate, so they are `write`.
 
 ---
 
@@ -518,6 +522,7 @@ commits.
 |---|---|
 | 1 | The schema as it stood, including the `fix_attempts` table of the Chisel integration |
 | 2 | Drops `fix_attempts` |
+| 3 | Adds `api_tokens.scope` |
 
 ---
 

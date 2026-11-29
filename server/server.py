@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Byron Marohn
 import asyncio
+import hmac
 import logging
 import os
 import signal
+import sys
 from typing import TYPE_CHECKING, Any, Optional
 
 from pydantic import ValidationError
-from quart import Quart, jsonify, request
+from quart import Quart, g, jsonify, request
 from werkzeug.exceptions import HTTPException, InternalServerError
 
 from tracker.api import (
-    CauseSummary, FrameSummary, GroupDetails, GroupSummary, OccurrenceSummary, Tracker,
+    ApiToken, CauseSummary, FrameSummary, GroupDetails, GroupSummary, OccurrenceSummary,
+    Tracker,
 )
 from tracker.config import from_env
 from tracker.ingest import IngestEvent, parse_event
@@ -165,15 +168,13 @@ def _resolve_fingerprint(tracker: Tracker, id_: str) -> Optional[str]:
     return tracker.get_fingerprint_by_short_id(normalized)
 
 
-def _require_authenticated_discord_id(tracker: Tracker) -> "str | tuple[Any, int, dict[str, str]]":
+def _authenticate(tracker: Tracker) -> "ApiToken | tuple[Any, int, dict[str, str]]":
     """Verify the request's `Authorization: Bearer <token>` header.
 
-    Returns the discord_id the token was minted for on success, or a
-    ready-to-return (json_body, status, headers) response tuple on failure.
-    Callers distinguish the two with isinstance, which narrows the type without
-    needing an assert that `python -O` would strip.
+    Returns what the token grants on success, or a ready-to-return (json_body, status,
+    headers) response tuple on failure. Callers distinguish the two with isinstance.
 
-    This discord_id is verified, not self-reported: the token can only have been
+    The discord_id is verified, not self-reported: the token can only have been
     obtained by running `/api-token create` as that Discord user (see
     NETWORK_API.md's "Attribution" section).
     """
@@ -182,18 +183,54 @@ def _require_authenticated_discord_id(tracker: Tracker) -> "str | tuple[Any, int
     token = raw_token.strip()
     if scheme.lower() != 'bearer' or not token:
         return jsonify({'error': 'missing Authorization: Bearer token'}), 401, auth_header
-    discord_id = tracker.verify_api_token(token)
-    if discord_id is None:
+    info = tracker.verify_api_token(token)
+    if info is None:
         return jsonify({'error': 'invalid or expired token'}), 401, auth_header
-    return discord_id
+    return info
 
 
-def create_app(
+def _caller() -> ApiToken:
+    """The token of the current /api request, set by the app's before_request hook."""
+    token: ApiToken = g.api_token
+    return token
+
+
+def create_ingest_app(
     tracker: Tracker,
+    ingest_token: str,
     bot: Optional["ExceptionBot"] = None,
     verbose: bool = True,
 ) -> Quart:
-    app = Quart(__name__)
+    """The internal listener: `/ingest` only, for the servers' plugins and the heap-logger,
+    which all send the shared ingest token. It is never exposed outside the cluster."""
+    app = Quart(__name__, static_folder=None)
+    expected = f'Bearer {ingest_token}'.encode()
+
+    @app.post('/ingest')
+    async def ingest_endpoint():
+        if not hmac.compare_digest(request.headers.get('Authorization', '').encode(), expected):
+            return jsonify({'error': 'missing or wrong ingest token'}), 401
+        raw = await request.get_json(force=True)
+        if raw is None:
+            return jsonify({'error': 'expected JSON body'}), 400
+        try:
+            event = parse_event(raw)
+        except ValidationError as e:
+            return jsonify({'error': e.errors()}), 400
+        fingerprint, is_new = tracker.ingest_event(event)
+        if verbose:
+            logger.info(_format_verbose_event(event, fingerprint, is_new))
+        if is_new and bot is not None:
+            _track_task(asyncio.create_task(bot.post_new_exception(fingerprint)))
+        return '', 204
+
+    return app
+
+
+def create_api_app(tracker: Tracker, bot: Optional["ExceptionBot"] = None) -> Quart:
+    """The public listener: `/api/*`, behind the ingress. Every request but
+    `/api/health` needs a user's token, and a read-only one can only GET."""
+    app = Quart(__name__, static_folder=None)
 
     def _dispatch_discord_edit(fingerprint: str) -> None:
         """Fire-and-forget re-edit of the group's live Discord message, if any.
@@ -228,29 +265,25 @@ def create_app(
             return jsonify({'error': 'group not found'}), 404
         return jsonify(_details_to_json(details)), 200
 
-    @app.post('/ingest')
-    async def ingest_endpoint():
-        raw = await request.get_json(force=True)
-        if raw is None:
-            return jsonify({'error': 'expected JSON body'}), 400
-        try:
-            event = parse_event(raw)
-        except ValidationError as e:
-            return jsonify({'error': e.errors()}), 400
-        fingerprint, is_new = tracker.ingest_event(event)
-        if verbose:
-            logger.info(_format_verbose_event(event, fingerprint, is_new))
-        if is_new and bot is not None:
-            _track_task(asyncio.create_task(bot.post_new_exception(fingerprint)))
-        return '', 204
-
     # -----------------------------------------------------------------------
     # /api/* routes (see NETWORK_API.md)
     #
-    # Reads are unauthenticated, same trust model as /ingest above
-    # (see README.md's "Security" section). Mutations require a bearer token
-    # minted by /api-token create. There is no /api/purge; that stays Discord-only.
+    # Every route but /api/health needs a token minted by /api-token create, and
+    # mutations need one that isn't read-only (see README.md's "Security" section).
+    # There is no /api/purge; that stays Discord-only.
     # -----------------------------------------------------------------------
+
+    @app.before_request
+    async def authenticate():
+        if request.path == '/api/health' or not request.path.startswith('/api/'):
+            return None
+        result = _authenticate(tracker)
+        if not isinstance(result, ApiToken):
+            return result
+        if request.method not in ('GET', 'HEAD', 'OPTIONS') and result.read_only:
+            return jsonify({'error': 'this token is read-only'}), 403
+        g.api_token = result
+        return None
 
     @app.get('/api/health')
     async def api_health():
@@ -320,9 +353,7 @@ def create_app(
         fingerprint = _resolve_fingerprint(tracker, group_id)
         if fingerprint is None:
             return jsonify({'error': 'group not found'}), 404
-        discord_id = _require_authenticated_discord_id(tracker)
-        if not isinstance(discord_id, str):
-            return discord_id
+        discord_id = _caller().discord_id
         tracker.mute_group(fingerprint, actor=await _resolve_actor(discord_id))
         _dispatch_discord_edit(fingerprint)
         return _mutated_group_response(fingerprint)
@@ -334,9 +365,7 @@ def create_app(
         fingerprint = _resolve_fingerprint(tracker, group_id)
         if fingerprint is None:
             return jsonify({'error': 'group not found'}), 404
-        discord_id = _require_authenticated_discord_id(tracker)
-        if not isinstance(discord_id, str):
-            return discord_id
+        discord_id = _caller().discord_id
         tracker.unmute_group(fingerprint, actor=await _resolve_actor(discord_id))
         _dispatch_discord_edit(fingerprint)
         return _mutated_group_response(fingerprint)
@@ -346,9 +375,7 @@ def create_app(
         fingerprint = _resolve_fingerprint(tracker, group_id)
         if fingerprint is None:
             return jsonify({'error': 'group not found'}), 404
-        discord_id = _require_authenticated_discord_id(tracker)
-        if not isinstance(discord_id, str):
-            return discord_id
+        discord_id = _caller().discord_id
         tracker.resolve_group(fingerprint, actor=await _resolve_actor(discord_id))
         _dispatch_discord_edit(fingerprint)
         return _mutated_group_response(fingerprint)
@@ -356,8 +383,7 @@ def create_app(
     # Quart's default error pages are HTML. For /api/* that means a typo'd path or an
     # unhandled DB error reaches the CLI as a wall of markup it can't pull a message
     # out of, so it falls back to printing a bare "HTTP 404". Everything under /api
-    # answers in the same {"error": ...} shape the routes above use; /ingest keeps
-    # Quart's defaults.
+    # answers in the same {"error": ...} shape the routes above use.
     def _is_api_request() -> bool:
         return request.path.startswith('/api/')
 
@@ -416,25 +442,31 @@ def _mask_token(token: str) -> str:
 
 
 async def _run_until_stopped(
-    app: Quart,
-    port: int,
+    listeners: list[tuple[str, Quart, int]],
     bot: Optional["ExceptionBot"],
     discord_token: Optional[str],
     stop: asyncio.Event,
 ) -> None:
-    """Run Quart and the optional Discord bot until a stop signal is received."""
+    """Run the Quart listeners and the optional Discord bot until a stop signal is received."""
+    async def stopped() -> None:
+        await stop.wait()
+
     tasks: list[asyncio.Task[Any]] = [
-        asyncio.create_task(app.run_task(host='0.0.0.0', port=port), name='quart'),
+        # shutdown_trigger, or each Hypercorn instance installs its own signal handlers
+        # in place of main()'s, and the clean shutdown below never runs.
+        asyncio.create_task(app.run_task(host='0.0.0.0', port=port, shutdown_trigger=stopped),
+                            name=name)
+        for name, app, port in listeners
     ]
     if bot is not None and discord_token:
         tasks.append(asyncio.create_task(bot.start(discord_token), name='discord'))
 
     # asyncio.wait requires Task/Future objects, so wrap the stop event in a task.
     stop_task: asyncio.Task[Any] = asyncio.create_task(stop.wait(), name='stop')
-    done, _ = await asyncio.wait([stop_task, *tasks], return_when=asyncio.FIRST_COMPLETED)
+    await asyncio.wait([stop_task, *tasks], return_when=asyncio.FIRST_COMPLETED)
     stop_task.cancel()
 
-    if stop_task in done:
+    if stop.is_set():
         logger.info('Shutdown signal received, stopping...')
         for task in tasks:
             task.cancel()
@@ -446,6 +478,14 @@ async def _run_until_stopped(
 async def main():
     config = from_env()
     port = int(os.environ.get('PORT', '8080'))
+    internal_port = int(os.environ.get('INTERNAL_PORT', '8081'))
+    # Stripped like the plugin strips its copy, so a secret made from a file with a
+    # trailing newline still matches.
+    ingest_token = os.environ.get('INGEST_TOKEN', '').strip()
+    if not ingest_token:
+        # Without it no server could report, and accepting ingest without one would
+        # let anything in the cluster write to the tracker.
+        sys.exit('INGEST_TOKEN is not set')
     discord_token = os.environ.get('DISCORD_TOKEN')
     channel_id = int(os.environ.get('DISCORD_CHANNEL', '0'))
     refresh_period = int(os.environ.get('DISCORD_REFRESH_PERIOD_SECONDS', '300'))
@@ -457,6 +497,7 @@ async def main():
         "  APP_PACKAGES=%s\n"
         "  EXPIRY_DAYS=%s\n"
         "  PORT=%s\n"
+        "  INTERNAL_PORT=%s\n"
         "  VERBOSE=%s\n"
         "  DISCORD_TOKEN=%s\n"
         "  DISCORD_CHANNEL=%s\n"
@@ -466,6 +507,7 @@ async def main():
         ','.join(config.app_packages),
         config.expiry_days,
         port,
+        internal_port,
         config.verbose,
         _mask_token(discord_token) if discord_token else '(not set)',
         channel_id if discord_token else '(not set)',
@@ -486,10 +528,14 @@ async def main():
     if discord_token:
         from bot import ExceptionBot  # pylint: disable=import-outside-toplevel
         bot = ExceptionBot(tracker, channel_id, refresh_period, slash_command_prefix, config)
-    app = create_app(tracker, bot, verbose=config.verbose)
+    listeners = [
+        ('api', create_api_app(tracker, bot), port),
+        ('ingest', create_ingest_app(tracker, ingest_token, bot, verbose=config.verbose),
+         internal_port),
+    ]
 
     try:
-        await _run_until_stopped(app, port, bot, discord_token, stop)
+        await _run_until_stopped(listeners, bot, discord_token, stop)
     finally:
         tracker.close()
         logger.info('Shutdown complete.')

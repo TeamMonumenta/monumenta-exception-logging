@@ -471,7 +471,7 @@ def test_raw_event_cap_is_per_server_and_hour(fresh_api):
 # ---------------------------------------------------------------------------
 
 def test_cause_chain_depth_is_capped(fresh_api):
-    """/ingest is unauthenticated, so the plugin's depth budget is not trusted."""
+    """The plugin's depth budget is a convention, so the server caps depth itself."""
     from tracker.ingest import MAX_CAUSE_DEPTH
 
     deep = copy.deepcopy(_WRAPPED_EVENT)
@@ -555,14 +555,17 @@ def test_refingerprint_normalizes_from_a_raw_message(fresh_api):
 
 
 def test_raw_event_cap_is_not_defeated_by_advancing_the_clock(fresh_api):
-    """timestamp_ms picks the hour bucket and is client-supplied on an open endpoint.
+    """timestamp_ms picks the hour bucket and is client-supplied.
 
     Stepping it forward on every event would otherwise land in a fresh bucket every time and
-    the cap would never trip.
+    the cap would never trip. Every event starts past the clamp, so all are clamped to the
+    same instant: starting the first at the current time would put it in a different hour
+    from the rest during the last five minutes of each hour.
     """
+    start_ms = int((time.time() + 3600) * 1000)
     for i in range(RAW_EVENT_CAP + 20):
         event = copy.deepcopy(_WRAPPED_EVENT)
-        event['timestamp_ms'] = int(time.time() * 1000) + i * 3_600_000
+        event['timestamp_ms'] = start_ms + i * 3_600_000
         fresh_api.ingest_event(parse_event(event))
     kept = fresh_api._conn.execute(  # pylint: disable=protected-access
         'SELECT COUNT(*) c FROM occurrences WHERE raw_event IS NOT NULL').fetchone()['c']

@@ -52,6 +52,7 @@ The plugin is configured via environment variables for simplicity in a docker/ku
 | Variable | Description |
 |---|---|
 | `EXCEPTLOG_INGEST_URL` | Full URL of the Python server's `POST /ingest` endpoint. If unset or not a valid URI, exception reporting is disabled. |
+| `EXCEPTLOG_INGEST_TOKEN` | The tracker's shared ingest token, sent as `Authorization: Bearer <token>`. Without it the tracker refuses every event, and the plugin warns about that at startup. Also passed to the heap-logger, so that its reports are accepted. |
 | `EXCEPTLOG_SERVER_NAME` | Server identity included in every event; falls back to the hostname, then to `unknown` |
 | `EXCEPTLOG_VERBOSE` | Set to any non-empty value other than `false` to enable verbose logging (logs every exception queued and each successful POST) |
 | `EXCEPTLOG_MIN_LEVEL` | Minimum Log4j2 level to report (default: `INFO`). Events below this are dropped before the rate limiter sees them. **Do not set this to `ERROR`** without reading "Reporting threshold" below - it silently discards most of what this tracker usefully reports. An unrecognized name falls back to `INFO`; `OFF` is rejected with a warning (unset `EXCEPTLOG_INGEST_URL` to disable reporting instead). Values below `INFO` (`DEBUG`, `TRACE`, `ALL`) have no additional effect, since the root logger is already capped at `INFO` on both Paper and Velocity. |
@@ -127,15 +128,17 @@ The server is configured via environment variables:
 | `DB_PATH` | Path to SQLite database (default: `tracker.db`) |
 | `APP_PACKAGES` | Comma-separated package prefixes for fingerprinting (default: `com.playmonumenta`) |
 | `EXPIRY_DAYS` | Number of days to retain exception groups and occurrences before purging (default: `14`) |
-| `PORT` | HTTP port (default: `8080`) |
+| `PORT` | Port of the network API, `/api/*` (default: `8080`). This is the one behind the ingress. |
+| `INTERNAL_PORT` | Port of `POST /ingest` (default: `8081`). Never expose it outside the cluster. |
+| `INGEST_TOKEN` | The shared token every sender must present to `/ingest` (see [PROTOCOL.md](PROTOCOL.md)). Required: the server exits at startup without it. |
 | `VERBOSE` | Log a formatted entry for every ingest submission (default: `true`; set to `false` to disable) |
 | `DISCORD_TOKEN` | Discord bot token; if unset, the bot is disabled |
 | `DISCORD_CHANNEL` | Discord channel ID (integer) |
 | `DISCORD_REFRESH_PERIOD_SECONDS` | Refresh loop interval in seconds (default: `300`) |
 | `SLASH_COMMAND_PREFIX` | Prefix prepended to all slash command names (default: empty). Use to run multiple bots in one Discord - e.g. `ex_play_` makes `/new` become `/ex_play_new`. |
 | `DISCORD_PURGE_USERS` | Comma-separated list of Discord user IDs permitted to run `/purge`. If empty (default), no one can run the command. |
-| `API_TOKEN_DEFAULT_TTL_HOURS` | Default lifetime of a network API bearer token minted by `/api-token create` when no `lifetime_hours` argument is given (default: `24`). |
-| `API_TOKEN_MAX_TTL_HOURS` | Upper bound on `/api-token create`'s `lifetime_hours` argument; requests above it are clamped, not rejected (default: `168`, i.e. 1 week). |
+| `API_TOKEN_DEFAULT_TTL_HOURS` | Default lifetime of a network API bearer token minted by `/api-token create` when no `lifetime_hours` argument is given (default: `720`, 30 days). |
+| `API_TOKEN_MAX_TTL_HOURS` | Upper bound on `/api-token create`'s `lifetime_hours` argument; requests above it are clamped, not rejected (default: `8760`, a year). |
 
 ## Architecture
 
@@ -218,7 +221,7 @@ Command names are prefixed by `SLASH_COMMAND_PREFIX` (default: empty, so names a
 | `/notify list` | - | n/a | List your notification rules with their IDs |
 | `/notify remove` | `id` | n/a | Remove a notification rule by ID |
 | `/notify test` | `id` | 5 DMs | Test a rule against all active groups |
-| `/api-token create` | `[lifetime_hours]` | n/a | Mint a network API bearer token bound to your Discord ID, shown once |
+| `/api-token create` | `[lifetime_hours] [read_only]` | n/a | Mint a network API bearer token bound to your Discord ID, shown once; `read_only` limits it to reading |
 | `/api-token revoke` | - | n/a | Revoke every network API token you have minted |
 
 `/unmute` also un-resolves: it returns a group to `active` and clears both the mute and
@@ -265,10 +268,10 @@ skipped with a warning logged if not granted.
 
 ### Network API (`/api/`)
 
-`server/server.py` also exposes `/api/*` routes on the same Quart app and port as `/ingest`,
-for querying and mutating exception groups without going through Discord.
-Reads are unauthenticated, same as `/ingest`; mutations require a bearer token minted via
-`/api-token create` in Discord. There is no `/api/purge`. Full endpoint reference, query
+`server/server.py` serves `/api/*` on `PORT`, separately from `/ingest` on `INTERNAL_PORT`,
+for querying and mutating exception groups without going through Discord. Every request
+but `/api/health` needs a bearer token minted via `/api-token create` in Discord, and
+mutations need one that isn't read-only. There is no `/api/purge`. Full endpoint reference, query
 parameters, and JSON conventions: [NETWORK_API.md](NETWORK_API.md). A zero-dependency Python
 CLI, `server/cli/exctl.py`, wraps the API (see [`server/cli/README.md`](server/cli/README.md)).
 
@@ -280,17 +283,23 @@ writes complete fast enough not to block the event loop meaningfully.
 
 ### Security
 
-No authentication. Plain HTTP only. You must ensure that the server is properly
-firewalled. `/ingest` and `/api/*` share the same Quart app and port, so this applies to
-both alike.
+The server listens on two ports, each accepting one kind of token, so that neither kind is
+any use where the other is reachable:
 
-`/api/*` reads are unauthenticated, same as `/ingest`. `/api/*` mutations additionally
-require a bearer token (see [NETWORK_API.md](NETWORK_API.md)'s "Attribution" section);
-the token identifies which Discord user a mutation is attributed to, but firewalling
-is still what controls who can reach the port at all.
+- `INTERNAL_PORT` serves only `POST /ingest`, which requires the shared `INGEST_TOKEN`.
+  Every server's plugin and the heap-logger send it. It is plain HTTP and must stay inside
+  the cluster; the Kubernetes Service maps it to port 80, which is what the plugins' URLs
+  use.
+- `PORT` serves only `/api/*`, behind the ingress (`exceptions-<env>-api.playmonumenta.com`).
+  Every request but `/api/health` needs a user's token from `/api-token create` (see
+  [NETWORK_API.md](NETWORK_API.md)'s "Attribution" section), which identifies the Discord
+  user a mutation is attributed to. A read-only token can make only `GET` requests. Who
+  can mint a token is controlled by who can see the slash command: the bot's Discord is
+  team-only.
 
-Because `/ingest` accepts anything that can reach the port, the server bounds what a single
-event can cost it rather than trusting the sender: cause chains, stored raw payloads, and
+One ingest token is shared by every sender, so it shows a sender is ours without showing
+it is well behaved. The server bounds what a single event can cost it rather than trusting
+the sender: cause chains, stored raw payloads, and
 event timestamps are all capped or clamped server-side (see [PROTOCOL.md](PROTOCOL.md)'s
 "Server-side limits").
 
@@ -312,8 +321,8 @@ make lint       # pylint
 make typecheck  # pyright (strict)
 make pytest     # pytest
 
-# Run server (Discord disabled if DISCORD_TOKEN is unset)
-python server.py
+# Run server (Discord disabled if DISCORD_TOKEN is unset): /api on 8080, /ingest on 8081
+INGEST_TOKEN=dev python server.py
 ```
 
 Runtime dependencies are in `server/requirements.txt`; dev/test dependencies (pytest, pylint,

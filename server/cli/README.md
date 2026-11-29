@@ -37,8 +37,9 @@ its default. There is no `purge` command: purge is Discord-only (see
 [NETWORK_API.md](../../NETWORK_API.md)).
 
 `<id>` accepts either the 8-character short ID shown in group listings or the full
-64-character fingerprint, in upper or lower case. `mute`, `unmute`/`reopen` and `resolve`
-require a bearer token (see below); the read-only commands don't.
+64-character fingerprint, in upper or lower case. Every command but `health` needs a
+bearer token (see below), and `mute`, `unmute`/`reopen` and `resolve` need one that isn't
+read-only.
 
 `mute`, `unmute`/`reopen` and `resolve` take several ids and make one API call per id,
 so one bug that fragmented into many groups can be closed in one command. An id that
@@ -82,10 +83,10 @@ exctl resolve 95daa028 1f3c9e07 c54b6556   # one bug, several groups
 ## Reaching the server
 
 `--base-url` defaults to `http://localhost:8080`. Set `$EXCTL_BASE_URL` to point
-somewhere else:
+somewhere else, such as a production tracker's ingress:
 
 ```bash
-export EXCTL_BASE_URL=http://localhost:9099
+export EXCTL_BASE_URL=https://exceptions-play-api.playmonumenta.com
 exctl health
 ```
 
@@ -94,10 +95,11 @@ configured proxy can't make a reachable server look unreachable.
 
 ## Getting a token
 
-Mutating commands (`mute`, `unmute`, `reopen`, `resolve`) require a bearer
-token that proves which Discord account you are. Run `/api-token create` in Discord
-(optionally with a `lifetime_hours` argument). It replies ephemerally with a token,
-shown once, and its expiry. Set it as `$EXCTL_API_TOKEN`:
+Every command but `health` sends a bearer token that proves which Discord account you
+are. Run `/api-token create` in Discord, optionally with a `lifetime_hours` argument
+(30 days by default, at most a year) and `read_only:True` for a token that can't mute or
+resolve. It replies ephemerally with a token, shown once, and its expiry. Set it as
+`$EXCTL_API_TOKEN`:
 
 ```bash
 export EXCTL_API_TOKEN=<token from /api-token create>

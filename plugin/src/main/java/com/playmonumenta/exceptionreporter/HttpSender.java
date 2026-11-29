@@ -12,16 +12,19 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 
 class HttpSender {
 	private final String mIngestUrl;
+	private final @Nullable String mIngestToken;
 	private final Logger mLogger;
 	private final HttpClient mHttpClient;
 	private final ExecutorService mExecutor;
 
-	HttpSender(String ingestUrl, Logger logger) {
+	HttpSender(String ingestUrl, @Nullable String ingestToken, Logger logger) {
 		mIngestUrl = ingestUrl;
+		mIngestToken = ingestToken;
 		mLogger = logger;
 		mExecutor = Executors.newSingleThreadExecutor(r -> {
 			Thread t = new Thread(r, "ExceptionReporter-HttpSender");
@@ -36,11 +39,14 @@ class HttpSender {
 		try {
 			mExecutor.submit(() -> {
 				try {
-					HttpRequest request = HttpRequest.newBuilder()
+					HttpRequest.Builder builder = HttpRequest.newBuilder()
 						.uri(URI.create(mIngestUrl))
 						.header("Content-Type", "application/json")
-						.POST(HttpRequest.BodyPublishers.ofString(json))
-						.build();
+						.POST(HttpRequest.BodyPublishers.ofString(json));
+					if (mIngestToken != null) {
+						builder.header("Authorization", "Bearer " + mIngestToken);
+					}
+					HttpRequest request = builder.build();
 					HttpResponse<Void> response = mHttpClient.send(request, HttpResponse.BodyHandlers.discarding());
 					if (response.statusCode() != 204) {
 						mLogger.warn("Ingest returned HTTP " + response.statusCode());

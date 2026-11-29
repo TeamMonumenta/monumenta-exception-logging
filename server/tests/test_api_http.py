@@ -14,11 +14,12 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 import pytest
+from quart.testing import QuartClient
 from tracker.config import TrackerConfig
 from tracker.api import FrameSummary, GroupDetails, GroupSummary, OccurrenceSummary, Tracker
 from tracker.ingest import parse_event
 from server import (
-    _details_to_json, _occurrence_to_json, _summary_to_json, create_app,
+    _details_to_json, _occurrence_to_json, _summary_to_json, create_api_app,
 )
 from tests.fixtures import EXAMPLE_EVENT, EXAMPLE_EVENT_2
 
@@ -49,6 +50,30 @@ class _FakeBot:
 
     async def resolve_display_name(self, discord_id: str) -> str:
         return f"TestUser#{discord_id}"
+
+
+class _TokenClient(QuartClient):
+    """A test client that sends `default_headers` unless a request sets Authorization."""
+    default_headers: dict[str, str] = {}
+
+    async def open(self, *args, **kwargs):  # type: ignore[no-untyped-def,override]
+        headers = dict(kwargs.pop('headers', None) or {})
+        if 'Authorization' not in headers:
+            headers.update(self.default_headers)
+        return await super().open(*args, headers=headers, **kwargs)
+
+
+def _api_app(tracker: Tracker, bot=None):  # type: ignore[no-untyped-def]
+    """The public app, whose test client sends a read-only token by default, so read
+    tests don't each have to mint one. Mutations pass a write token explicitly."""
+    app = create_api_app(tracker, bot)
+    token, _ = tracker.create_api_token('999999999999999999', ttl_hours=24, read_only=True)
+
+    class _Client(_TokenClient):
+        default_headers = {'Authorization': f'Bearer {token}'}
+
+    app.test_client_class = _Client
+    return app
 
 
 def _bearer(tracker: Tracker, discord_id: str = '123456789012345678') -> dict[str, str]:
@@ -193,7 +218,7 @@ def test_occurrence_to_json():
 def test_health_ok():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/health')
             assert resp.status_code == 200
@@ -208,7 +233,7 @@ def test_health_ok():
 def test_list_groups_empty():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups')
             assert resp.status_code == 200
@@ -222,7 +247,7 @@ def test_list_groups_returns_total_and_groups():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         tracker.ingest_event(parse_event(EXAMPLE_EVENT_2))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups')
             data = await resp.get_json()
@@ -240,7 +265,7 @@ def test_list_groups_filters_by_status():
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         tracker.ingest_event(parse_event(EXAMPLE_EVENT_2))
         tracker.mute_group(fp1)
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups?status=muted')
             data = await resp.get_json()
@@ -252,7 +277,7 @@ def test_list_groups_filters_by_status():
 def test_list_groups_invalid_status_400():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups?status=bogus')
             assert resp.status_code == 400
@@ -262,7 +287,7 @@ def test_list_groups_invalid_status_400():
 def test_list_groups_invalid_sort_400():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups?sort=bogus')
             assert resp.status_code == 400
@@ -272,7 +297,7 @@ def test_list_groups_invalid_sort_400():
 def test_list_groups_non_integer_limit_400():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups?limit=abc')
             assert resp.status_code == 400
@@ -283,7 +308,7 @@ def test_list_groups_out_of_range_limit_clamped_not_rejected():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups?limit=999999')
             assert resp.status_code == 200
@@ -295,7 +320,7 @@ def test_list_groups_search_filter():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         tracker.ingest_event(parse_event(EXAMPLE_EVENT_2))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups?search=lang.exception')
             data = await resp.get_json()
@@ -312,7 +337,7 @@ def test_get_group_by_full_fingerprint():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get(f'/api/groups/{fp1}')
             assert resp.status_code == 200
@@ -325,7 +350,7 @@ def test_get_group_by_short_id_case_insensitive():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get(f'/api/groups/{fp1[:8].upper()}')
             assert resp.status_code == 200
@@ -337,7 +362,7 @@ def test_get_group_by_short_id_case_insensitive():
 def test_get_group_unknown_404():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups/deadbeef')
             assert resp.status_code == 404
@@ -347,7 +372,7 @@ def test_get_group_unknown_404():
 def test_get_group_unknown_full_fingerprint_404():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get(f'/api/groups/{"0" * 64}')
             assert resp.status_code == 404
@@ -362,7 +387,7 @@ def test_get_occurrences():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get(f'/api/groups/{fp1}/occurrences')
             assert resp.status_code == 200
@@ -375,7 +400,7 @@ def test_get_occurrences():
 def test_get_occurrences_unknown_group_404():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/groups/deadbeef/occurrences')
             assert resp.status_code == 404
@@ -390,7 +415,7 @@ def test_list_servers():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/servers')
             assert resp.status_code == 200
@@ -408,7 +433,7 @@ def test_mute_group():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/mute', headers=_bearer(tracker)
@@ -426,7 +451,7 @@ def test_mute_group_attributed_with_resolved_display_name():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         fake_bot = _FakeBot()
-        app = create_app(tracker, bot=fake_bot)  # type: ignore[arg-type]
+        app = _api_app(tracker, bot=fake_bot)  # type: ignore[arg-type]
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/mute', headers=_bearer(tracker)
@@ -442,7 +467,7 @@ def test_unmute_group_also_clears_resolve_attribution():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         tracker.resolve_group(fp1, actor="Alice")
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/unmute', headers=_bearer(tracker)
@@ -458,7 +483,7 @@ def test_resolve_group():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/resolve', headers=_bearer(tracker)
@@ -473,7 +498,7 @@ def test_resolve_group():
 def test_mute_unknown_group_404():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(
                 '/api/groups/deadbeef/mute', headers=_bearer(tracker)
@@ -486,7 +511,7 @@ def test_mute_missing_token_401():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = create_api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(f'/api/groups/{fp1}/mute')
             assert resp.status_code == 401
@@ -504,7 +529,7 @@ def test_mute_invalid_token_401(bad_header):
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = create_api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/mute', headers={'Authorization': bad_header}
@@ -518,7 +543,7 @@ def test_mute_expired_token_401():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         token, _ = tracker.create_api_token('123456789012345678', ttl_hours=-1)
-        app = create_app(tracker)
+        app = create_api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/mute', headers={'Authorization': f'Bearer {token}'}
@@ -533,7 +558,7 @@ def test_mute_revoked_token_401():
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         token, _ = tracker.create_api_token('123456789012345678', ttl_hours=24)
         tracker.revoke_api_tokens('123456789012345678')
-        app = create_app(tracker)
+        app = create_api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/mute', headers={'Authorization': f'Bearer {token}'}
@@ -550,7 +575,7 @@ def test_mute_accepts_any_case_of_the_bearer_scheme(scheme):
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         token, _ = tracker.create_api_token('123456789012345678', ttl_hours=24)
-        app = create_app(tracker)
+        app = create_api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/mute', headers={'Authorization': f'{scheme} {token}'}
@@ -566,7 +591,7 @@ def test_mute_tolerates_extra_whitespace_after_the_scheme():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         token, _ = tracker.create_api_token('123456789012345678', ttl_hours=24)
-        app = create_app(tracker)
+        app = create_api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/mute', headers={'Authorization': f'Bearer  {token}'}
@@ -579,7 +604,7 @@ def test_mute_401_carries_www_authenticate_header():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = create_api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(f'/api/groups/{fp1}/mute')
             assert resp.status_code == 401
@@ -593,7 +618,7 @@ def test_mute_dispatches_discord_edit_when_bot_present():
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         tracker.set_discord_message_id(fp1, "111111111111111111")
         fake_bot = _FakeBot()
-        app = create_app(tracker, bot=fake_bot)  # type: ignore[arg-type]
+        app = _api_app(tracker, bot=fake_bot)  # type: ignore[arg-type]
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/mute', headers=_bearer(tracker)
@@ -609,7 +634,7 @@ def test_mute_no_discord_dispatch_without_tracked_message():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
         fake_bot = _FakeBot()
-        app = create_app(tracker, bot=fake_bot)  # type: ignore[arg-type]
+        app = _api_app(tracker, bot=fake_bot)  # type: ignore[arg-type]
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/mute', headers=_bearer(tracker)
@@ -625,7 +650,7 @@ def test_mute_works_with_discord_entirely_disabled():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker, bot=None)
+        app = _api_app(tracker, bot=None)
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1}/mute', headers=_bearer(tracker)
@@ -644,7 +669,7 @@ def test_get_group_by_uppercase_full_fingerprint():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get(f'/api/groups/{fp1.upper()}')
             assert resp.status_code == 200
@@ -657,7 +682,7 @@ def test_mutate_by_uppercase_short_id():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
         fp1, _ = tracker.ingest_event(parse_event(EXAMPLE_EVENT))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post(
                 f'/api/groups/{fp1[:8].upper()}/mute', headers=_bearer(tracker)
@@ -674,7 +699,7 @@ def test_mutate_by_uppercase_short_id():
 def test_unknown_api_path_returns_json_error():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/nope')
             assert resp.status_code == 404
@@ -685,19 +710,19 @@ def test_unknown_api_path_returns_json_error():
 def test_wrong_method_on_api_path_returns_json_error():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
-            resp = await client.post('/api/servers')
+            resp = await client.post('/api/servers', headers=_bearer(tracker))
             assert resp.status_code == 405
             assert 'error' in (await resp.get_json())
     _run(_inner())
 
 
 def test_non_api_404_keeps_default_html_response():
-    """Only /api/* switches to JSON errors; /ingest and friends are untouched."""
+    """Only /api/* switches to JSON errors; other paths keep Quart's default page."""
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/definitely-not-a-route')
             assert resp.status_code == 404
@@ -713,7 +738,7 @@ def test_unhandled_error_on_api_path_returns_json_500():
             raise sqlite3.OperationalError("database is locked")
 
         tracker.get_distinct_servers = _boom  # type: ignore[method-assign]
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.get('/api/servers')
             assert resp.status_code == 500
@@ -728,7 +753,7 @@ def test_unhandled_error_on_api_path_returns_json_500():
 def test_no_purge_route():
     async def _inner():
         tracker = Tracker(TrackerConfig(db_path=':memory:'))
-        app = create_app(tracker)
+        app = _api_app(tracker)
         async with app.test_client() as client:
             resp = await client.post('/api/purge', headers=_bearer(tracker))
             assert resp.status_code == 404

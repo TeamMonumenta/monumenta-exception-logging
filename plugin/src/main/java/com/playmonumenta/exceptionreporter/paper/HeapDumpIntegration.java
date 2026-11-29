@@ -18,6 +18,7 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.bukkit.Bukkit;
+import org.jetbrains.annotations.Nullable;
 
 class HeapDumpIntegration {
 	// Matches spark's confirmed heap dump completion line.
@@ -38,6 +39,7 @@ class HeapDumpIntegration {
 	private final String mServerId;
 	private final String mHeaplogUrl;
 	private final String mExceptlogUrl;
+	private final @Nullable String mExceptlogToken;
 	private final Logger mLogger;
 	private final org.bukkit.plugin.Plugin mPlugin;
 	private final HttpClient mHttpClient;
@@ -52,11 +54,12 @@ class HeapDumpIntegration {
 	// processing if two completion messages somehow arrive in quick succession.
 	private final AtomicBoolean mNotifyInFlight = new AtomicBoolean(false);
 
-	HeapDumpIntegration(String serverId, String heaplogUrl, String exceptlogUrl, Logger logger,
-		org.bukkit.plugin.Plugin plugin) {
+	HeapDumpIntegration(String serverId, String heaplogUrl, String exceptlogUrl,
+		@Nullable String exceptlogToken, Logger logger, org.bukkit.plugin.Plugin plugin) {
 		mServerId = serverId;
 		mHeaplogUrl = heaplogUrl;
 		mExceptlogUrl = exceptlogUrl;
+		mExceptlogToken = exceptlogToken;
 		mLogger = logger;
 		mPlugin = plugin;
 		mHttpClient = HttpClient.newHttpClient();
@@ -103,6 +106,7 @@ class HeapDumpIntegration {
 		// project's m-prefix field style and Gson's snake_case serialization.
 		String json = "{\"heapdump_path\":" + GSON.toJson(path)
 			+ ",\"exception_logger_url\":" + GSON.toJson(mExceptlogUrl)
+			+ ",\"exception_logger_token\":" + GSON.toJson(mExceptlogToken)
 			+ ",\"server_id\":" + GSON.toJson(mServerId) + "}";
 
 		Thread sender = new Thread(() -> {

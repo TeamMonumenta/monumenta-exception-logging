@@ -103,6 +103,11 @@ PLATFORMS: dict[str, Platform] = {
 }
 
 
+# Sent to the plugin as EXCEPTLOG_INGEST_TOKEN; the stub refuses events without it, as
+# the real server does.
+INGEST_TOKEN = "integration-test-token"
+
+
 class StubIngest:
     """Minimal stand-in for the Python server's POST /ingest."""
 
@@ -113,6 +118,10 @@ class StubIngest:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # pylint: disable=invalid-name
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.headers.get("Authorization") != f"Bearer {INGEST_TOKEN}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
                 try:
                     events.put(json.loads(body))
                 except json.JSONDecodeError:
@@ -303,7 +312,8 @@ def run_target(target: str, jar: Path, java: str) -> tuple[bool, str]:
     server_id = f"itest-{name}-{version}"
     ingest = StubIngest()
     env = dict(os.environ)
-    env.update({"EXCEPTLOG_INGEST_URL": ingest.url, "EXCEPTLOG_SERVER_NAME": server_id})
+    env.update({"EXCEPTLOG_INGEST_URL": ingest.url, "EXCEPTLOG_INGEST_TOKEN": INGEST_TOKEN,
+                "EXCEPTLOG_SERVER_NAME": server_id})
     for var in ("EXCEPTLOG_MIN_LEVEL", "EXCEPTLOG_VERBOSE", "HEAPLOG_INGEST_URL", "HEAPLOG_AUTO_DUMP"):
         env.pop(var, None)
 
