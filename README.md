@@ -21,6 +21,12 @@ loads on Paper and on Velocity proxies. On every log event at or above `EXCEPTLO
 - Serializes them as JSON ([PROTOCOL.md](PROTOCOL.md))
 - POSTs to the ingest server asynchronously (fire-and-forget, 20 events/sec rate limit)
 
+Some exceptions are dropped first: other software's complaints about connections from outside that
+it couldn't handle, which say nothing about our code (`KnownNoise`). Today those are players'
+connections to the proxy resetting, and scanners or broken clients on Votifier's port. A rule
+names the logger, the exception class and text in its message, so the same exceptions from
+anywhere else are still reported.
+
 The appender is attached at plugin startup to the core root `Logger`
 (`LogManager.getRootLogger()`) and removed on disable. It is deliberately not attached through
 `LogManager.getContext(false)`, which from a plugin classloader can return a *child* context whose

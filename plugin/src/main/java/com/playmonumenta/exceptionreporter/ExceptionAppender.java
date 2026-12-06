@@ -78,6 +78,9 @@ public class ExceptionAppender extends AbstractAppender {
 		if (!event.getLevel().isMoreSpecificThan(mMinLevel)) {
 			return;
 		}
+		if (KnownNoise.matches(event.getLoggerName(), thrown)) {
+			return;
+		}
 		if (mEventsThisSecond.getAndIncrement() >= MAX_EVENTS_PER_SECOND) {
 			return;
 		}
