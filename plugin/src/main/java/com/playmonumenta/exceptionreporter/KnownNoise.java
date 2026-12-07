@@ -6,8 +6,8 @@ package com.playmonumenta.exceptionreporter;
 import java.util.List;
 
 /**
- * Exceptions other software logs about connections from outside that it couldn't handle, which say
- * nothing about our code and only bury what does. Dropped before they are reported.
+ * Exceptions other software logs about connections that failed, which say nothing about our code
+ * and only bury what does. Dropped before they are reported.
  */
 final class KnownNoise {
 	/** A logger, a class name ending, and text in the message of the exception or one of its causes */
@@ -20,7 +20,11 @@ final class KnownNoise {
 		/* Scanners and broken clients on Votifier's port */
 		new Rule("nuvotifier", "Errors$NativeIoException", "Connection reset by peer"),
 		new Rule("nuvotifier", "DecoderException", "Could not decrypt data"),
-		new Rule("nuvotifier", "CorruptedFrameException", "Could not decrypt data")
+		new Rule("nuvotifier", "CorruptedFrameException", "Could not decrypt data"),
+		/* The proxy couldn't reach a shard, nearly always one that is restarting */
+		new Rule("com.velocitypowered.proxy.connection.client.ConnectedPlayer", "AnnotatedConnectException", "Operation not permitted"),
+		new Rule("com.velocitypowered.proxy.connection.client.ConnectedPlayer", "AnnotatedConnectException", "Connection refused"),
+		new Rule("com.velocitypowered.proxy.connection.client.ConnectedPlayer", "QuietRuntimeException", "unexpectedly closed")
 	);
 
 	private KnownNoise() {
