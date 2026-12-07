@@ -44,12 +44,30 @@ spec:
           value: "7"
         - name: HEAPLOG_HEAPDUMP_DIR
           value: /spark
+        - name: HEAPLOG_MEMORY_PER_DUMP_BYTE
+          value: "0.6"
+        - name: HEAPLOG_NODE_RESERVE_MB
+          value: "8192"
+        - name: HEAPLOG_MEMORY_POLL_SECONDS
+          value: "60"
+        - name: HEAPLOG_MAX_ATTEMPTS
+          value: "3"
+        - name: HEAPLOG_RETRY_DELAY_SECONDS
+          value: "1800"
         resources:
+          # Idle almost all the time (~50 MiB). heaptool needs about 0.42 bytes per byte of
+          # dump, for a few minutes, and server.py waits for that much to be free on the node
+          # before starting it.
+          #
+          # The small request and no priorityClassName (priority 0) are on purpose: if a node
+          # runs short while heaptool runs, this is the first pod evicted or OOM killed, not
+          # a shard. If the OOM killer kills heaptool alone, the run is retried later; if it
+          # takes the whole container, or the pod is evicted, the dump is left unanalyzed.
           requests:
-            cpu: 500m
-            memory: 12Gi
+            cpu: 100m
+            memory: 64Mi
           limits:
-            cpu: 500m
+            cpu: "2"
             memory: 12Gi
 
 ---

@@ -11,8 +11,15 @@ physical node has a local instance with direct access to its node-local heap dum
    developer runs `/spark heapdump` manually.
 2. The exception-logging plugin's always-on log watcher detects spark's completion
    message, extracts the output path, and POSTs a job to this service.
-3. heap-logger queues the job. Jobs are processed one at a time (heap dumps are multi-GB
-   and running heaptool concurrently would exhaust node memory).
+3. heap-logger queues the job. Jobs are processed one at a time, smallest dump first (heap
+   dumps are multi-GB and running heaptool concurrently would exhaust node memory), and each
+   waits until the node has enough memory available for heaptool. A run killed by a signal
+   (usually the OOM killer, since this pod is the first to go when a node runs short) is
+   retried later. If the whole container is killed or the pod evicted instead, the queue is
+   lost and those dumps stay unanalyzed in the dump directory. A dump that can't be analyzed, because it needs more memory than the
+   node or pod could ever give heaptool, because heaptool keeps getting killed, or because
+   heaptool fails, is reported to the exception-logger as a
+   `HeapAnalysisFailedException` instead.
 4. `heaptool --json` analyzes the dump and returns a JSON array of leak patterns.
 5. Each pattern is formatted as a synthetic exception and POSTed to the exception-logger,
    where it is fingerprinted, grouped, and surfaced in Discord.
@@ -50,11 +57,16 @@ component and resolves the filename against `HEAPLOG_HEAPDUMP_DIR`.
 | `HEAPLOG_HEAPTOOL_EXTRA_ARGS` | `` | Extra args passed to heaptool. `--json` is always added implicitly and must not be included here. |
 | `HEAPLOG_RETENTION_DAYS` | `0` | Days to retain processed dumps before deletion. `0` disables deletion (keep all). |
 | `HEAPLOG_HEAPDUMP_DIR` | `/spark` | Directory where heap dumps are written by spark inside this container. |
+| `HEAPLOG_MEMORY_PER_DUMP_BYTE` | `0.6` | Memory heaptool needs per byte of dump (0.42 measured on a 2.1 GB shard dump). |
+| `HEAPLOG_NODE_RESERVE_MB` | `8192` | Memory to leave for the rest of the node. heaptool waits until `MemAvailable` covers both. |
+| `HEAPLOG_MEMORY_POLL_SECONDS` | `60` | How often to check `MemAvailable` while waiting. |
+| `HEAPLOG_MAX_ATTEMPTS` | `3` | Runs of heaptool per dump before giving up, if it keeps being killed (usually OOM). Other failures aren't retried. |
+| `HEAPLOG_RETRY_DELAY_SECONDS` | `1800` | Wait before retrying a killed run. |
 
 ## Processed dump lifecycle
 
-After analysis completes (whether or not any patterns were found), the `.hprof` file is
-moved to a `processed/` subdirectory under `HEAPLOG_HEAPDUMP_DIR`. If `HEAPLOG_RETENTION_DAYS`
+After analysis completes (whether or not any patterns were found, and also when
+heap-logger gives up on the dump), the `.hprof` file is moved to a `processed/` subdirectory under `HEAPLOG_HEAPDUMP_DIR`. If `HEAPLOG_RETENTION_DAYS`
 is set to a value greater than 0, any file in `processed/` whose modification time is older
 than that many days is deleted at the end of each job.
 
@@ -73,6 +85,16 @@ frames     : one frame per step in the retention chain
 The `message` field is the fingerprint key. The same leak pattern appearing on multiple
 servers will be grouped into a single exception group by the exception-logger because
 the first class and instance count are deterministic per pattern type.
+
+A dump that couldn't be analyzed is reported once, with no frames:
+
+```
+class_name : com.playmonumenta.memoryleak.HeapAnalysisFailedException
+message    : why, e.g. "heaptool was killed by signal 9 on all 3 attempts"
+```
+
+The dump's path is in the event's log message rather than the exception message, so each
+kind of failure is one group however many dumps it happens to.
 
 ## Running locally
 
