@@ -23,9 +23,10 @@ loads on Paper and on Velocity proxies. On every log event at or above `EXCEPTLO
 
 Some exceptions are dropped first: other software's complaints about connections that failed,
 which say nothing about our code (`KnownNoise`). Today those are players' connections to the proxy
-resetting, scanners or broken clients on Votifier's port, and the proxy failing to reach a shard
-(usually one that is restarting). A rule names the logger, the exception class and text in its
-message, so the same exceptions from anywhere else are still reported.
+resetting, scanners or broken clients on Votifier's port, the proxy failing to reach a shard
+(usually one that is restarting), and a player's packet arriving after their connection to a shard
+closed. A rule names the logger, the exception class and text in its message (or any message, for
+an exception that never has one), so the same exceptions from anywhere else are still reported.
 
 The appender is attached at plugin startup to the core root `Logger`
 (`LogManager.getRootLogger()`) and removed on disable. It is deliberately not attached through
