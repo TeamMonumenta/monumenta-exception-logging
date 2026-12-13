@@ -4,14 +4,18 @@
 package com.playmonumenta.exceptionreporter;
 
 import java.util.List;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Exceptions other software logs about connections that failed, which say nothing about our code
  * and only bury what does. Dropped before they are reported.
  */
 final class KnownNoise {
-	/** A logger, a class name ending, and text in the message of the exception or one of its causes */
-	private record Rule(String mLogger, String mClassSuffix, String mMessagePart) {
+	/**
+	 * A logger, a class name ending, and text in the message of the exception or one of its causes.
+	 * A null message part matches any message, for exceptions that never have one.
+	 */
+	private record Rule(String mLogger, String mClassSuffix, @Nullable String mMessagePart) {
 	}
 
 	private static final List<Rule> RULES = List.of(
@@ -24,7 +28,10 @@ final class KnownNoise {
 		/* The proxy couldn't reach a shard, nearly always one that is restarting */
 		new Rule("com.velocitypowered.proxy.connection.client.ConnectedPlayer", "AnnotatedConnectException", "Operation not permitted"),
 		new Rule("com.velocitypowered.proxy.connection.client.ConnectedPlayer", "AnnotatedConnectException", "Connection refused"),
-		new Rule("com.velocitypowered.proxy.connection.client.ConnectedPlayer", "QuietRuntimeException", "unexpectedly closed")
+		new Rule("com.velocitypowered.proxy.connection.client.ConnectedPlayer", "QuietRuntimeException", "unexpectedly closed"),
+		new Rule("com.velocitypowered.proxy.connection.client.ConnectedPlayer", "ReadTimeoutException", null),
+		/* A player's packet arrived after their connection to a shard had closed */
+		new Rule("com.velocitypowered.proxy.connection.MinecraftConnection", "IllegalStateException", "Not connected to server!")
 	);
 
 	private KnownNoise() {
@@ -32,9 +39,10 @@ final class KnownNoise {
 
 	static boolean matches(String loggerName, Throwable thrown) {
 		for (Rule rule : RULES) {
+			String messagePart = rule.mMessagePart();
 			if (rule.mLogger().equals(loggerName)
 				&& thrown.getClass().getName().endsWith(rule.mClassSuffix())
-				&& messageContains(thrown, rule.mMessagePart())) {
+				&& (messagePart == null || messageContains(thrown, messagePart))) {
 				return true;
 			}
 		}
