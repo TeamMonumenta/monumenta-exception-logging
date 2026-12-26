@@ -55,6 +55,7 @@ spec:
       labels:
         app: pr-bot
     spec:
+      priorityClassName: monumenta-infra
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -122,4 +123,4 @@ spec:
             memory: 256Mi
           requests:
             cpu: 50m
-            memory: 64Mi
+            memory: 96Mi

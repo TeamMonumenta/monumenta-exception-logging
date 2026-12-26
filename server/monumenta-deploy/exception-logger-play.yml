@@ -71,6 +71,7 @@ spec:
       labels:
         app: exception-logger
     spec:
+      priorityClassName: monumenta-play
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -156,4 +157,4 @@ spec:
             memory: 256Mi
           requests:
             cpu: 50m
-            memory: 64Mi
+            memory: 96Mi
